@@ -2,12 +2,17 @@
 //!
 //! ISPConfig users authenticate against Dovecot, so rustsync never stores
 //! passwords. Each check opens an IMAP connection, sends LOGIN, and LOGOUTs.
-//! A short-lived cache of successful logins is planned for the push phase.
+//! [`CachedAuthenticator`] remembers successful logins for a few minutes, so
+//! a phone's steady stream of Ping and Sync requests does not cost a LOGIN
+//! each.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ring::hmac;
 
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt, BufReader,
@@ -136,6 +141,101 @@ impl Authenticator for ImapAuthenticator {
     }
 }
 
+/// Most logins the cache holds; beyond that, new logins are not cached.
+const CACHE_MAX_ENTRIES: usize = 10_000;
+
+/// Remembers successful logins for a while.
+///
+/// Only an HMAC-SHA256 of the password is kept, under a key drawn at start-up,
+/// so the cache never holds a password and dies with the process. Rejected
+/// logins are never cached (every bad password reaches Dovecot, and the
+/// fail2ban log line), and a rejection drops the user's cached login.
+pub struct CachedAuthenticator<A> {
+    inner: A,
+    ttl: Duration,
+    key: hmac::Key,
+    entries: Mutex<HashMap<String, CacheEntry>>,
+}
+
+struct CacheEntry {
+    tag: hmac::Tag,
+    expires: Instant,
+}
+
+impl<A: Authenticator> CachedAuthenticator<A> {
+    /// Wraps `inner`, remembering successful logins for `ttl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::Io`] if the system random generator fails.
+    pub fn new(inner: A, ttl: Duration) -> Result<Self, AuthError> {
+        let key = hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .map_err(|_| AuthError::Io(std::io::Error::other("no system randomness")))?;
+        Ok(Self {
+            inner,
+            ttl,
+            key,
+            entries: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, CacheEntry>> {
+        // A panic while holding the lock cannot leave the map inconsistent.
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached(&self, user: &str, password: &str) -> bool {
+        let entries = self.entries();
+        entries.get(user).is_some_and(|e| {
+            e.expires > Instant::now()
+                && hmac::verify(&self.key, password.as_bytes(), e.tag.as_ref()).is_ok()
+        })
+    }
+
+    fn remember(&self, user: &str, password: &str) {
+        let now = Instant::now();
+        let mut entries = self.entries();
+        if entries.len() >= CACHE_MAX_ENTRIES {
+            entries.retain(|_, e| e.expires > now);
+            if entries.len() >= CACHE_MAX_ENTRIES && !entries.contains_key(user) {
+                return;
+            }
+        }
+        entries.insert(
+            user.to_owned(),
+            CacheEntry {
+                tag: hmac::sign(&self.key, password.as_bytes()),
+                expires: now + self.ttl,
+            },
+        );
+    }
+
+    fn forget(&self, user: &str) {
+        self.entries().remove(user);
+    }
+}
+
+impl<A: Authenticator> Authenticator for CachedAuthenticator<A> {
+    fn verify<'a>(&'a self, user: &'a str, password: &'a str) -> AuthFuture<'a> {
+        Box::pin(async move {
+            if self.ttl.is_zero() {
+                return self.inner.verify(user, password).await;
+            }
+            if self.cached(user, password) {
+                return Ok(AuthResult::Accepted);
+            }
+            let result = self.inner.verify(user, password).await?;
+            match result {
+                AuthResult::Accepted => self.remember(user, password),
+                AuthResult::Rejected => self.forget(user),
+            }
+            Ok(result)
+        })
+    }
+}
+
 async fn run_login<S>(stream: S, user: &str, pass: &str) -> Result<AuthResult, AuthError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -244,7 +344,13 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    use super::{AuthResult, Authenticator, ImapAuthenticator, quote};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::{
+        AuthFuture, AuthResult, Authenticator, CachedAuthenticator, ImapAuthenticator, quote,
+    };
     use crate::config::{ImapConfig, ImapSecurity};
 
     #[test]
@@ -311,5 +417,90 @@ mod tests {
         // Port 9 (discard) would fail to connect: proves no connection is made.
         let r = auth(9).verify("x", "a\r\na2 LOGOUT").await.unwrap();
         assert_eq!(r, AuthResult::Rejected);
+    }
+
+    /// Accepts one password and counts the checks that reach it.
+    struct Counting {
+        password: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Authenticator for Counting {
+        fn verify<'a>(&'a self, _: &'a str, password: &'a str) -> AuthFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let ok = password == self.password;
+            Box::pin(async move {
+                Ok(if ok {
+                    AuthResult::Accepted
+                } else {
+                    AuthResult::Rejected
+                })
+            })
+        }
+    }
+
+    fn cached(ttl: Duration) -> (CachedAuthenticator<Counting>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = Counting {
+            password: "right",
+            calls: calls.clone(),
+        };
+        (CachedAuthenticator::new(inner, ttl).unwrap(), calls)
+    }
+
+    #[tokio::test]
+    async fn cache_skips_repeated_logins() {
+        let (auth, calls) = cached(Duration::from_secs(60));
+        for _ in 0..3 {
+            assert_eq!(
+                auth.verify("u", "right").await.unwrap(),
+                AuthResult::Accepted
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Another user is checked separately.
+        assert_eq!(
+            auth.verify("v", "right").await.unwrap(),
+            AuthResult::Accepted
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cache_never_accepts_another_password() {
+        let (auth, calls) = cached(Duration::from_secs(60));
+        auth.verify("u", "right").await.unwrap();
+        assert_eq!(
+            auth.verify("u", "wrong").await.unwrap(),
+            AuthResult::Rejected
+        );
+        assert_eq!(
+            auth.verify("u", "wrong").await.unwrap(),
+            AuthResult::Rejected
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "rejections are not cached");
+        // The rejection dropped the cached login, so this goes to the server.
+        assert_eq!(
+            auth.verify("u", "right").await.unwrap(),
+            AuthResult::Accepted
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn cache_entries_expire() {
+        let (auth, calls) = cached(Duration::from_millis(20));
+        auth.verify("u", "right").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        auth.verify("u", "right").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_disables_the_cache() {
+        let (auth, calls) = cached(Duration::ZERO);
+        auth.verify("u", "right").await.unwrap();
+        auth.verify("u", "right").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

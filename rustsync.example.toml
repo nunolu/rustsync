@@ -24,3 +24,9 @@ security = "starttls"
 [state]
 # SQLite database for device and sync state.
 path = "/var/lib/rustsync/state.db"
+
+[auth]
+# Seconds a successful login is remembered, in memory, as a keyed hash of the
+# password. An old password keeps working for at most this long after a
+# change. 0 sends every request to Dovecot.
+cache_ttl = 300

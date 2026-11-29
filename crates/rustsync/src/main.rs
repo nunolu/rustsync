@@ -4,10 +4,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 
-use rustsync::auth::ImapAuthenticator;
+use rustsync::auth::{CachedAuthenticator, ImapAuthenticator};
 use rustsync::config::Config;
 use rustsync::http::{AppState, router};
 use rustsync::imap::ImapConnector;
@@ -71,8 +72,13 @@ fn main() -> ExitCode {
 async fn serve(config: Config) -> std::io::Result<()> {
     let store = StateStore::open(&config.state.path)
         .map_err(|e| std::io::Error::other(format!("{}: {e}", config.state.path.display())))?;
+    let auth = CachedAuthenticator::new(
+        ImapAuthenticator::new(config.imap.clone()),
+        Duration::from_secs(config.auth.cache_ttl),
+    )
+    .map_err(std::io::Error::other)?;
     let state = AppState {
-        auth: Arc::new(ImapAuthenticator::new(config.imap.clone())),
+        auth: Arc::new(auth),
         state: store,
         mail: Arc::new(ImapConnector::new(config.imap.clone())),
         smtp: Arc::new(SmtpClient::new(config.smtp())),

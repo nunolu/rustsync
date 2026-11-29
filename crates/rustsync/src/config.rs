@@ -21,6 +21,32 @@ pub struct Config {
     /// Where device and sync state is stored.
     #[serde(default)]
     pub state: StateConfig,
+    /// Authentication settings.
+    #[serde(default)]
+    pub auth: AuthConfig,
+}
+
+/// Authentication settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Seconds a successful login is remembered, so that every request
+    /// (a phone sends one at least every heartbeat) does not cost an IMAP
+    /// LOGIN. 0 checks every request against Dovecot.
+    #[serde(default = "default_cache_ttl")]
+    pub cache_ttl: u64,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            cache_ttl: default_cache_ttl(),
+        }
+    }
+}
+
+fn default_cache_ttl() -> u64 {
+    300
 }
 
 /// State database location.
@@ -179,6 +205,7 @@ mod tests {
         assert_eq!(c.listen.to_string(), "127.0.0.1:8080");
         assert_eq!(c.imap.security, ImapSecurity::None);
         assert_eq!(c.imap.port(), 143);
+        assert_eq!(c.auth.cache_ttl, 300);
         let smtp = c.smtp();
         assert_eq!(
             (smtp.host.as_str(), smtp.port(), smtp.security),

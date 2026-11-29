@@ -947,6 +947,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http-body-util",
  "mail-parser",
+ "ring",
  "rusqlite",
  "rustls-native-certs",
  "rustsync-eas",
