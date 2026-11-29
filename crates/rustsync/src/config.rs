@@ -1,7 +1,7 @@
 //! Configuration, loaded from a TOML file.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -15,6 +15,30 @@ pub struct Config {
     pub listen: SocketAddr,
     /// IMAP server used for authentication and mail.
     pub imap: ImapConfig,
+    /// Where device and sync state is stored.
+    #[serde(default)]
+    pub state: StateConfig,
+}
+
+/// State database location.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateConfig {
+    /// Path of the SQLite database file.
+    #[serde(default = "default_state_path")]
+    pub path: PathBuf,
+}
+
+impl Default for StateConfig {
+    fn default() -> Self {
+        Self {
+            path: default_state_path(),
+        }
+    }
+}
+
+fn default_state_path() -> PathBuf {
+    PathBuf::from("/var/lib/rustsync/state.db")
 }
 
 /// How to reach the IMAP server.

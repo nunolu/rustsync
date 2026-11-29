@@ -2,7 +2,9 @@
 
 mod auth;
 mod config;
+mod handlers;
 mod http;
+mod state;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 use crate::auth::ImapAuthenticator;
 use crate::config::Config;
 use crate::http::{AppState, router};
+use crate::state::StateStore;
 
 const USAGE: &str = "usage: rustsync [--config <path>] | --version";
 const DEFAULT_CONFIG: &str = "/etc/rustsync/rustsync.toml";
@@ -70,8 +73,11 @@ fn main() -> ExitCode {
 }
 
 async fn serve(config: Config) -> std::io::Result<()> {
+    let store = StateStore::open(&config.state.path)
+        .map_err(|e| std::io::Error::other(format!("{}: {e}", config.state.path.display())))?;
     let state = AppState {
         auth: Arc::new(ImapAuthenticator::new(config.imap.clone())),
+        state: store,
     };
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;

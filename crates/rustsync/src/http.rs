@@ -14,6 +14,8 @@ use base64::engine::general_purpose::STANDARD;
 use rustsync_eas::{Command, ProtocolVersion, RequestParams};
 
 use crate::auth::{AuthResult, Authenticator};
+use crate::handlers::{self, Context, HandlerError, Reply};
+use crate::state::{DeviceKey, StateStore};
 
 /// The path every ActiveSync client uses.
 pub const ACTIVESYNC_PATH: &str = "/Microsoft-Server-ActiveSync";
@@ -27,7 +29,12 @@ const REALM: &str = "Basic realm=\"ActiveSync\"";
 pub struct AppState {
     /// Credential checker.
     pub auth: Arc<dyn Authenticator>,
+    /// Device and sync state.
+    pub state: StateStore,
 }
+
+/// Content type of ActiveSync request and response bodies.
+const WBXML: &str = "application/vnd.ms-sync.wbxml";
 
 /// Builds the HTTP router.
 pub fn router(state: AppState) -> Router {
@@ -44,7 +51,7 @@ async fn activesync(
     method: Method,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
-    _body: Bytes,
+    body: Bytes,
 ) -> Response {
     let forwarded = headers
         .get("x-forwarded-for")
@@ -84,10 +91,10 @@ async fn activesync(
             return StatusCode::BAD_REQUEST.into_response();
         }
     };
-    let (Some(command), Some(device_id), Some(_device_type)) = (
+    let (Some(command), Some(device_id), Some(device_type)) = (
         params.command,
-        params.device_id.as_deref(),
-        params.device_type.as_deref(),
+        params.device_id.clone(),
+        params.device_type.clone(),
     ) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -101,14 +108,127 @@ async fn activesync(
             .into_response();
     };
 
-    tracing::info!(%user, device_id, %command, %version, "request");
-    dispatch(command)
+    let device = DeviceKey {
+        user: user.to_lowercase(),
+        device_id,
+    };
+    if let Err(e) = state.state.touch_device(&device, &device_type).await {
+        tracing::error!("{e}");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    if !command.allowed_unprovisioned()
+        && let Some(resp) = check_provisioning(&state.state, &device, &params, &headers).await
+    {
+        return resp;
+    }
+    let request = match decode_body(&body) {
+        Ok(doc) => doc,
+        Err(e) => {
+            tracing::info!(%user, %command, "undecodable WBXML body: {e}");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
+
+    tracing::info!(%user, device_id = %device.device_id, %command, %version, "request");
+    let ctx = Context {
+        device,
+        device_type,
+        version,
+        command,
+    };
+    match handlers::dispatch(&ctx, &state.state, request.as_ref()).await {
+        Ok(Reply::Wbxml(doc)) => wbxml_response(&doc),
+        Ok(Reply::NotImplemented) => {
+            tracing::debug!(%command, "command not implemented yet");
+            StatusCode::NOT_IMPLEMENTED.into_response()
+        }
+        Err(HandlerError::BadRequest(m)) => {
+            tracing::info!(%command, "bad request: {m}");
+            StatusCode::BAD_REQUEST.into_response()
+        }
+        Err(e) => {
+            tracing::error!(%command, "{e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
-/// Placeholder until command handlers exist.
-fn dispatch(command: Command) -> Response {
-    tracing::debug!(%command, "command not implemented yet");
-    StatusCode::NOT_IMPLEMENTED.into_response()
+/// Returns a response if the device must (re-)provision first.
+async fn check_provisioning(
+    state: &StateStore,
+    device: &DeviceKey,
+    params: &RequestParams,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let sent = params.policy_key.or_else(|| header_policy_key(headers));
+    match state.policy_key(device).await {
+        Ok(stored) if provisioning_required(sent, stored) => {
+            tracing::info!(user = %device.user, device_id = %device.device_id, "provisioning required");
+            Some(retry_after_provision())
+        }
+        Ok(_) => None,
+        Err(e) => {
+            tracing::error!("{e}");
+            Some(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+fn decode_body(body: &[u8]) -> Result<Option<rustsync_wbxml::Element>, rustsync_wbxml::Error> {
+    if body.is_empty() {
+        Ok(None)
+    } else {
+        rustsync_wbxml::decode(body).map(Some)
+    }
+}
+
+/// Z-Push 2.7.7 index.php: provisioning is required when the device sent
+/// policy key 0, or its key does not match the stored one (including when
+/// none is stored). LOOSE_PROVISIONING is not supported.
+fn provisioning_required(sent: Option<u32>, stored: Option<u32>) -> bool {
+    match (sent, stored) {
+        (Some(0), _) | (_, None) => true,
+        (sent, Some(stored)) => sent != Some(stored),
+    }
+}
+
+/// HTTP 449, as Z-Push 2.7.7 sends for every protocol version.
+fn retry_after_provision() -> Response {
+    StatusCode::from_u16(449)
+        .unwrap_or(StatusCode::FORBIDDEN)
+        .into_response()
+}
+
+fn header_policy_key(headers: &HeaderMap) -> Option<u32> {
+    headers
+        .get("x-ms-policykey")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn wbxml_response(doc: &rustsync_wbxml::Element) -> Response {
+    match rustsync_wbxml::encode(doc) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, WBXML),
+                (
+                    header::HeaderName::from_static("ms-server-activesync"),
+                    ProtocolVersion::LATEST.as_str(),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!("cannot encode response: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn options_response() -> Response {
@@ -194,6 +314,7 @@ mod tests {
 
     use super::{ACTIVESYNC_PATH, AppState, router};
     use crate::auth::{AuthFuture, AuthResult, Authenticator};
+    use crate::state::StateStore;
 
     struct OnePassword;
 
@@ -213,6 +334,7 @@ mod tests {
     fn app() -> axum::Router {
         router(AppState {
             auth: Arc::new(OnePassword),
+            state: StateStore::in_memory().unwrap(),
         })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
     }
@@ -289,16 +411,109 @@ mod tests {
         assert_eq!(resp.headers()["x-ms-rp"], "14.0,14.1,16.0,16.1");
     }
 
+    fn post(app_query: &str, policy_key: Option<&str>, body: Vec<u8>) -> Request<Body> {
+        let mut req = Request::post(format!("{ACTIVESYNC_PATH}?{app_query}"))
+            .header("authorization", basic("nuno@example.org", "pw"))
+            .header("ms-asprotocolversion", "16.1")
+            .header("content-type", "application/vnd.ms-sync.wbxml");
+        if let Some(k) = policy_key {
+            req = req.header("x-ms-policykey", k);
+        }
+        req.body(Body::from(body)).unwrap()
+    }
+
+    const FOLDERSYNC: &str = "Cmd=FolderSync&DeviceId=abc&DeviceType=iPhone";
+    const PROVISION: &str = "Cmd=Provision&DeviceId=abc&DeviceType=iPhone";
+
     #[tokio::test]
-    async fn valid_post_reaches_dispatch() {
-        let req = Request::post(format!(
-            "{ACTIVESYNC_PATH}?Cmd=FolderSync&DeviceId=abc&DeviceType=iPhone"
-        ))
-        .header("authorization", basic("nuno@example.org", "pw"))
-        .header("ms-asprotocolversion", "16.1")
-        .body(Body::empty())
-        .unwrap();
-        assert_eq!(send(req).await.status(), StatusCode::NOT_IMPLEMENTED);
+    async fn unprovisioned_device_gets_449() {
+        let resp = send(post(FOLDERSYNC, None, Vec::new())).await;
+        assert_eq!(resp.status().as_u16(), 449);
+    }
+
+    fn provision_body(ack_key: Option<&str>) -> Vec<u8> {
+        use rustsync_eas::codepage::provision as p;
+        use rustsync_wbxml::Element;
+        let mut policy = Element::new(p::PAGE, p::POLICY)
+            .with(Element::new(p::PAGE, p::POLICY_TYPE).with("MS-EAS-Provisioning-WBXML"));
+        if let Some(k) = ack_key {
+            policy = policy
+                .with(Element::new(p::PAGE, p::POLICY_KEY).with(k))
+                .with(Element::new(p::PAGE, p::STATUS).with("1"));
+        }
+        let doc = Element::new(p::PAGE, p::PROVISION)
+            .with(Element::new(p::PAGE, p::POLICIES).with(policy));
+        rustsync_wbxml::encode(&doc).unwrap()
+    }
+
+    async fn policy_key_from(resp: axum::response::Response) -> String {
+        use http_body_util::BodyExt as _;
+        use rustsync_eas::codepage::provision as p;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()["content-type"],
+            "application/vnd.ms-sync.wbxml"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let doc = rustsync_wbxml::decode(&bytes).unwrap();
+        doc.child(p::PAGE, p::POLICIES)
+            .and_then(|e| e.child(p::PAGE, p::POLICY))
+            .and_then(|e| e.child(p::PAGE, p::POLICY_KEY))
+            .and_then(rustsync_wbxml::Element::text)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn provisioning_unlocks_commands() {
+        let app = app();
+        let call = |req| app.clone().oneshot(req);
+
+        let temp = policy_key_from(
+            call(post(PROVISION, Some("0"), provision_body(None)))
+                .await
+                .unwrap(),
+        )
+        .await;
+        // The temporary key does not unlock commands.
+        let resp = call(post(FOLDERSYNC, Some(&temp), Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 449);
+
+        let key = policy_key_from(
+            call(post(PROVISION, Some(&temp), provision_body(Some(&temp))))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let resp = call(post(FOLDERSYNC, Some(&key), Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+        let resp = call(post(FOLDERSYNC, Some("0"), Vec::new())).await.unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            449,
+            "policy key 0 always forces provisioning"
+        );
+    }
+
+    #[tokio::test]
+    async fn garbage_body_is_bad_request() {
+        let resp = send(post(PROVISION, None, b"not wbxml".to_vec())).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn provisioning_rules_match_z_push() {
+        use super::provisioning_required as req;
+        assert!(req(None, None));
+        assert!(req(Some(5), None));
+        assert!(req(Some(0), Some(0)));
+        assert!(req(None, Some(5)));
+        assert!(req(Some(4), Some(5)));
+        assert!(!req(Some(5), Some(5)));
     }
 
     #[tokio::test]
