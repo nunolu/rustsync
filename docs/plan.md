@@ -8,8 +8,8 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    (HTTP and auth in PR #3, Provision and state in PR #4, FolderSync in the next PR).
 3. **Email** *(in progress)*: Sync for mail, body preferences, ItemOperations, MoveItems, flags,
    SendMail, SmartReply, SmartForward. Done: Sync for mail with body preferences, flags
-   and deletes. Next: attachments and ItemOperations, MoveItems, GetItemEstimate, then
-   SendMail, SmartReply and SmartForward.
+   and deletes; attachments, ItemOperations (attachment and item fetch, empty folder),
+   MoveItems, GetItemEstimate. Next: SendMail, SmartReply and SmartForward.
 4. **Push**: Ping on IMAP IDLE, heartbeat, loop detection. Benchmark against Z-Push.
 5. **Contacts and calendar**: CardDAV and CalDAV sync, recurrence, time zones,
    MeetingResponse.

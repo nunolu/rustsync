@@ -533,7 +533,7 @@ mod tests {
             "FolderSync with SyncKey 0 announces versions"
         );
         let resp = call(post(
-            "Cmd=GetItemEstimate&DeviceId=abc&DeviceType=iPhone",
+            "Cmd=Ping&DeviceId=abc&DeviceType=iPhone",
             Some(&key),
             Vec::new(),
         ))

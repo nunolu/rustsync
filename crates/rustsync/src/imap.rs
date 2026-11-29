@@ -214,6 +214,15 @@ pub struct RawMessage {
     pub raw: Vec<u8>,
 }
 
+/// The outcome of [`MailSession::move_message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    /// The message does not exist.
+    NotFound,
+    /// Moved; the UID in the target, if it could be determined.
+    To(Option<u32>),
+}
+
 /// A logged-in mail session.
 pub trait MailSession: Send {
     /// Lists all mailboxes.
@@ -251,6 +260,17 @@ pub trait MailSession: Send {
         uid: u32,
         target: Option<&'a str>,
     ) -> MailFuture<'a, ()>;
+
+    /// Moves a message to `target`.
+    fn move_message<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        uid: u32,
+        target: &'a str,
+    ) -> MailFuture<'a, Moved>;
+
+    /// Deletes every message in a mailbox (subfolders are kept).
+    fn empty<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, ()>;
 
     /// Ends the session (best effort).
     fn logout(self: Box<Self>) -> MailFuture<'static, ()>;
@@ -440,6 +460,57 @@ impl MailSession for ImapSession {
                     .try_collect()
                     .await?;
             }
+            Ok(())
+        }))
+    }
+
+    fn move_message<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        uid: u32,
+        target: &'a str,
+    ) -> MailFuture<'a, Moved> {
+        Box::pin(bounded(async move {
+            // Ported from Z-Push 2.7.7 backend/imap/imap.php (MoveMessage):
+            // the new UID is the destination's UIDNEXT before the move. We
+            // confirm it with a search afterwards, which Z-Push does not.
+            self.select(mailbox).await?;
+            if self
+                .session
+                .uid_search(format!("UID {uid}"))
+                .await?
+                .is_empty()
+            {
+                return Ok(Moved::NotFound);
+            }
+            let before = self.session.status(target, "(UIDNEXT)").await?.uid_next;
+            self.session.uid_mv(uid.to_string(), target).await?;
+            let Some(next) = before else {
+                return Ok(Moved::To(None));
+            };
+            self.select(target).await?;
+            let found = self.session.uid_search(format!("UID {next}:*")).await?;
+            Ok(Moved::To(match found.len() {
+                // "UID n:*" also matches the highest UID when n is above it.
+                1 => found.into_iter().next().filter(|u| *u >= next),
+                _ => None,
+            }))
+        }))
+    }
+
+    fn empty<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, ()> {
+        Box::pin(bounded(async move {
+            self.select(mailbox).await?;
+            if self.session.uid_search("ALL").await?.is_empty() {
+                return Ok(());
+            }
+            let _: Vec<_> = self
+                .session
+                .store("1:*", "+FLAGS.SILENT (\\Deleted)")
+                .await?
+                .try_collect()
+                .await?;
+            let _: Vec<_> = self.session.expunge().await?.try_collect().await?;
             Ok(())
         }))
     }
@@ -821,6 +892,31 @@ pub mod fake {
             if let (Some(m), Some(t)) = (msg, target) {
                 let raw = String::from_utf8(m.raw).unwrap();
                 s.append(t, m.date, m.flags.0, &raw);
+            }
+            ready(Ok(()))
+        }
+
+        fn move_message<'a>(
+            &'a mut self,
+            mailbox: &'a str,
+            uid: u32,
+            target: &'a str,
+        ) -> MailFuture<'a, super::Moved> {
+            let mut s = self.server();
+            let msg = s
+                .folders
+                .get_mut(mailbox)
+                .and_then(|f| f.messages.remove(&uid));
+            let moved = msg.map_or(super::Moved::NotFound, |m| {
+                let raw = String::from_utf8(m.raw).unwrap();
+                super::Moved::To(Some(s.append(target, m.date, m.flags.0, &raw)))
+            });
+            ready(Ok(moved))
+        }
+
+        fn empty<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, ()> {
+            if let Some(f) = self.server().folders.get_mut(mailbox) {
+                f.messages.clear();
             }
             ready(Ok(()))
         }

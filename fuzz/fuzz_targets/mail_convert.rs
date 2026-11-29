@@ -25,7 +25,11 @@ fuzz_target!(|data: &[u8]| {
         all_or_none: sel & 0x40 != 0,
         preview: Some(u32::from(sel)),
     }];
-    let doc = application_data(&msg, Rendering { prefs: &prefs, ios: sel & 0x80 != 0 });
+    let doc = application_data(&msg, Rendering { prefs: &prefs, ios: sel & 0x80 != 0, collection_id: "5" });
     let bytes = rustsync_wbxml::encode(&doc).expect("encodes");
     rustsync_wbxml::decode(&bytes).expect("decodes");
+    // Every listed attachment must resolve.
+    for part in 0..u32::from(sel % 8) {
+        let _ = rustsync::mail::attachment_content(&msg.raw, part);
+    }
 });

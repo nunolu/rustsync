@@ -460,6 +460,96 @@ impl StateStore {
         .await
     }
 
+    /// Returns the newest stored state of a collection and its key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure or a corrupt snapshot.
+    pub async fn latest_collection<T: DeserializeOwned + Send + 'static>(
+        &self,
+        key: &DeviceKey,
+        collection_id: &str,
+    ) -> Result<Option<(u64, T)>, StateError> {
+        let (user, id, coll) = (
+            key.user.clone(),
+            key.device_id.clone(),
+            collection_id.to_owned(),
+        );
+        let row = self
+            .with(move |c| {
+                c.query_row(
+                    "SELECT sync_key, state FROM collection WHERE user = ?1 AND device_id = ?2
+                     AND collection_id = ?3 ORDER BY sync_key DESC LIMIT 1",
+                    params![user, id, coll],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+            })
+            .await?;
+        row.map(|(k, j)| {
+            serde_json::from_str(&j)
+                .map(|t| (k.cast_unsigned(), t))
+                .map_err(StateError::Corrupt)
+        })
+        .transpose()
+    }
+
+    /// Applies `f` to every stored state of a collection (current and
+    /// previous key), for changes the device made outside Sync (MoveItems).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure or a corrupt snapshot.
+    pub async fn update_collection<T, F>(
+        &self,
+        key: &DeviceKey,
+        collection_id: &str,
+        f: F,
+    ) -> Result<(), StateError>
+    where
+        T: DeserializeOwned + Serialize,
+        F: Fn(&mut T) + Send + 'static,
+    {
+        let (user, id, coll) = (
+            key.user.clone(),
+            key.device_id.clone(),
+            collection_id.to_owned(),
+        );
+        let result = self
+            .with(move |c| {
+                let tx = c.unchecked_transaction()?;
+                let rows: Vec<(i64, String)> = tx
+                    .prepare(
+                        "SELECT sync_key, state FROM collection
+                         WHERE user = ?1 AND device_id = ?2 AND collection_id = ?3",
+                    )?
+                    .query_map(params![user, id, coll], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                for (k, json) in rows {
+                    let Ok(mut state) = serde_json::from_str::<T>(&json) else {
+                        return Ok(Err(k));
+                    };
+                    f(&mut state);
+                    let Ok(json) = serde_json::to_string(&state) else {
+                        return Ok(Err(k));
+                    };
+                    tx.execute(
+                        "UPDATE collection SET state = ?5 WHERE user = ?1 AND device_id = ?2
+                         AND collection_id = ?3 AND sync_key = ?4",
+                        params![user, id, coll, k, json],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(Ok(()))
+            })
+            .await?;
+        result.map_err(|k| {
+            StateError::Corrupt(serde::de::Error::custom(format!(
+                "collection state under key {k}"
+            )))
+        })
+    }
+
     /// Reads device information (for tests; admin tooling later).
     #[cfg(test)]
     ///

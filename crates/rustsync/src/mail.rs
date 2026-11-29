@@ -12,12 +12,13 @@
 //!   INTERNALDATE.
 //! - Importance comes from `Importance` or `X-Priority`; normal otherwise.
 //!
-//! Attachments (and ItemOperations to fetch them) come in a later change;
-//! MIME bodies already carry them.
+//! - Attachments are listed with a file reference
+//!   `<collection>:<uid>:<part>` that ItemOperations resolves (Z-Push uses
+//!   the same `folderid:id:part` shape). Inline parts are marked inline.
 
 use std::fmt::Write as _;
 
-use mail_parser::{Address, MessageParser, MimeHeaders as _, PartType};
+use mail_parser::{Address, Message, MessageParser, MimeHeaders as _, PartType};
 use rustsync_eas::codepage::{air_sync_base as asb, email as em, email2 as em2};
 use rustsync_wbxml::{Element, Node};
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,8 @@ pub struct Rendering<'a> {
     pub prefs: &'a [BodyPreference],
     /// iOS devices (`iPhone`, `iPad`, `iPod`) get MIME instead of HTML.
     pub ios: bool,
+    /// Collection the message is in, for attachment file references.
+    pub collection_id: &'a str,
 }
 
 impl Rendering<'_> {
@@ -85,6 +88,29 @@ enum Smime {
     Encrypted,
 }
 
+/// Detects S/MIME by the top-level content type.
+fn smime_kind(m: &Message<'_>) -> Smime {
+    match m.content_type() {
+        Some(ct)
+            if ct.ctype().eq_ignore_ascii_case("multipart")
+                && ct
+                    .subtype()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("signed")) =>
+        {
+            Smime::Signed
+        }
+        Some(ct)
+            if ct.ctype().eq_ignore_ascii_case("application")
+                && ct.subtype().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("pkcs7-mime") || s.eq_ignore_ascii_case("x-pkcs7-mime")
+                }) =>
+        {
+            Smime::Encrypted
+        }
+        _ => Smime::None,
+    }
+}
+
 /// Builds the Email `ApplicationData` for a full Add or Fetch.
 #[must_use]
 pub fn application_data(msg: &RawMessage, render: Rendering<'_>) -> Element {
@@ -105,25 +131,7 @@ pub fn application_data(msg: &RawMessage, render: Rendering<'_>) -> Element {
         return data.with(body(body_type::MIME, &msg.raw, None, false));
     };
 
-    let smime = match m.content_type() {
-        Some(ct)
-            if ct.ctype().eq_ignore_ascii_case("multipart")
-                && ct
-                    .subtype()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("signed")) =>
-        {
-            Smime::Signed
-        }
-        Some(ct)
-            if ct.ctype().eq_ignore_ascii_case("application")
-                && ct.subtype().is_some_and(|s| {
-                    s.eq_ignore_ascii_case("pkcs7-mime") || s.eq_ignore_ascii_case("x-pkcs7-mime")
-                }) =>
-        {
-            Smime::Encrypted
-        }
-        _ => Smime::None,
-    };
+    let smime = smime_kind(&m);
 
     let mut display_to = None;
     let to = m.to().map(|a| addresses(a, &mut display_to));
@@ -171,6 +179,9 @@ pub fn application_data(msg: &RawMessage, render: Rendering<'_>) -> Element {
 
     let (kind, body_el) = message_body(&m, msg, render, smime);
     data = data.with(body_el);
+    if let Some(list) = attachments(&m, msg.uid, render.collection_id) {
+        data = data.with(list);
+    }
 
     data = data
         .with(text(
@@ -260,6 +271,116 @@ fn message_body(
         text_body(kind, &content, pref, preview.as_deref())
     };
     (kind, el)
+}
+
+/// Lists the message's attachments (Z-Push `GetMessage`).
+fn attachments(m: &mail_parser::Message<'_>, uid: u32, collection_id: &str) -> Option<Element> {
+    let mut list = Element::new(asb::PAGE, asb::ATTACHMENTS);
+    for &id in &m.attachments {
+        let Some(part) = m.parts.get(id as usize) else {
+            continue;
+        };
+        let inline = part
+            .content_disposition()
+            .is_some_and(|d| d.ctype().eq_ignore_ascii_case("inline"));
+        let name = part
+            .attachment_name()
+            .or_else(|| part.content_description())
+            .map_or_else(
+                || {
+                    let ext = part
+                        .content_type()
+                        .and_then(|ct| extension(ct.ctype(), ct.subtype()));
+                    match ext {
+                        Some(e) if inline => format!("inline_{id}.{e}"),
+                        Some(e) => format!("attachment_{id}.{e}"),
+                        None => "unknown attachment".to_owned(),
+                    }
+                },
+                str::to_owned,
+            );
+        let mut a = Element::new(asb::PAGE, asb::ATTACHMENT)
+            .with(text(asb::PAGE, asb::DISPLAY_NAME, &name))
+            .with(text(
+                asb::PAGE,
+                asb::FILE_REFERENCE,
+                &file_reference(collection_id, uid, id),
+            ))
+            .with(text(asb::PAGE, asb::METHOD, "1"))
+            .with(text(
+                asb::PAGE,
+                asb::ESTIMATED_DATA_SIZE,
+                &part.contents().len().to_string(),
+            ));
+        if let Some(cid) = part.content_id() {
+            a = a.with(text(
+                asb::PAGE,
+                asb::CONTENT_ID,
+                cid.trim_matches(['<', '>']),
+            ));
+        }
+        a = a.with(text(
+            asb::PAGE,
+            asb::IS_INLINE,
+            if inline { "1" } else { "0" },
+        ));
+        list = list.with(a);
+    }
+    (!list.children.is_empty()).then_some(list)
+}
+
+/// A file extension for common inline types (Z-Push `$mimeTypes`, abridged).
+fn extension(ctype: &str, subtype: Option<&str>) -> Option<&'static str> {
+    let sub = subtype?.to_ascii_lowercase();
+    Some(match (ctype.to_ascii_lowercase().as_str(), sub.as_str()) {
+        ("image", "jpeg" | "jpg" | "pjpeg") => "jpg",
+        ("image", "png") => "png",
+        ("image", "gif") => "gif",
+        ("image", "bmp") => "bmp",
+        ("image", "webp") => "webp",
+        ("image", "heic") => "heic",
+        ("image", "svg+xml") => "svg",
+        ("image", "tiff") => "tif",
+        ("application", "pdf") => "pdf",
+        ("text", "calendar") => "ics",
+        ("message", "rfc822") => "eml",
+        _ => return None,
+    })
+}
+
+/// Attachment file reference: `<collection>:<uid>:<part>`.
+#[must_use]
+pub fn file_reference(collection_id: &str, uid: u32, part: u32) -> String {
+    format!("{collection_id}:{uid}:{part}")
+}
+
+/// Splits a file reference into collection id, UID and part.
+#[must_use]
+pub fn parse_file_reference(reference: &str) -> Option<(&str, u32, u32)> {
+    let mut it = reference.rsplitn(3, ':');
+    let part = it.next()?.parse().ok()?;
+    let uid = it.next()?.parse().ok()?;
+    let collection = it.next().filter(|c| !c.is_empty())?;
+    Some((collection, uid, part))
+}
+
+/// The decoded content and media type of one attachment part. `None` if
+/// the message does not parse or `part` is not one of its attachments.
+#[must_use]
+pub fn attachment_content(raw: &[u8], part: u32) -> Option<(String, Vec<u8>)> {
+    let m = MessageParser::default().parse(raw)?;
+    if !m.attachments.contains(&part) {
+        return None;
+    }
+    let p = m.parts.get(part as usize)?;
+    let ctype = p.content_type().map_or_else(
+        || "application/octet-stream".to_owned(),
+        |ct| match ct.subtype() {
+            Some(sub) => format!("{}/{}", ct.ctype(), sub),
+            None => ct.ctype().to_owned(),
+        },
+    );
+    Some((ctype, p.contents().to_vec()))
 }
 
 /// The `ApplicationData` of a server-side flag change: Read and Flag only.
@@ -532,6 +653,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             Rendering {
                 prefs: &prefs,
                 ios: false,
+                collection_id: "5",
             },
         );
         assert_eq!(
@@ -582,6 +704,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             Rendering {
                 prefs: &prefs,
                 ios: false,
+                collection_id: "5",
             },
         );
         let b = d.child(asb::PAGE, asb::BODY).unwrap();
@@ -598,6 +721,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             Rendering {
                 prefs: &prefs,
                 ios: true,
+                collection_id: "5",
             },
         );
         let b = d.child(asb::PAGE, asb::BODY).unwrap();
@@ -624,6 +748,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             Rendering {
                 prefs: &prefs,
                 ios: false,
+                collection_id: "5",
             },
         );
         let b = d.child(asb::PAGE, asb::BODY).unwrap();
@@ -654,6 +779,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             Rendering {
                 prefs: &prefs,
                 ios: false,
+                collection_id: "5",
             },
         );
         let data = d
@@ -680,9 +806,105 @@ Content-Type: text/html; charset=utf-8\r\n\
                 Rendering {
                     prefs: &[],
                     ios: true,
+                    collection_id: "5",
                 },
             );
             rustsync_wbxml::encode(&d).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use rustsync_eas::codepage::air_sync_base as asb;
+    use rustsync_wbxml::Element;
+
+    use super::{Rendering, application_data, attachment_content, parse_file_reference};
+    use crate::imap::{Flags, RawMessage};
+
+    pub const MIXED: &str = "From: a@example.org\r\n\
+Subject: files\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=m\r\n\
+\r\n\
+--m\r\n\
+Content-Type: multipart/related; boundary=r\r\n\
+\r\n\
+--r\r\n\
+Content-Type: text/html\r\n\
+\r\n\
+<p>see <img src=\"cid:logo@x\"></p>\r\n\
+--r\r\n\
+Content-Type: image/png\r\n\
+Content-ID: <logo@x>\r\n\
+Content-Disposition: inline\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+iVBORw0K\r\n\
+--r--\r\n\
+--m\r\n\
+Content-Type: application/pdf; name=\"Rechnung März.pdf\"\r\n\
+Content-Disposition: attachment; filename*=UTF-8''Rechnung%20M%C3%A4rz.pdf\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+JVBERi0xLjQK\r\n\
+--m--\r\n";
+
+    #[test]
+    fn lists_and_resolves_attachments() {
+        let msg = RawMessage {
+            uid: 42,
+            flags: Flags(0),
+            internal_date: Some(0),
+            raw: MIXED.as_bytes().to_vec(),
+        };
+        let d = application_data(
+            &msg,
+            Rendering {
+                prefs: &[],
+                ios: false,
+                collection_id: "9",
+            },
+        );
+        let order: Vec<u8> = d
+            .elements()
+            .filter(|e| e.page == asb::PAGE)
+            .map(|e| e.tag)
+            .collect();
+        assert_eq!(order, [asb::BODY, asb::ATTACHMENTS, asb::NATIVE_BODY_TYPE]);
+        let list: Vec<&Element> = d
+            .child(asb::PAGE, asb::ATTACHMENTS)
+            .unwrap()
+            .elements()
+            .collect();
+        assert_eq!(list.len(), 2);
+        let get = |a: &Element, t| a.child(asb::PAGE, t).and_then(Element::text).unwrap();
+        let (inline, pdf) = (list[0], list[1]);
+        assert_eq!(get(inline, asb::IS_INLINE), "1");
+        assert_eq!(get(inline, asb::CONTENT_ID), "logo@x");
+        assert!(
+            std::path::Path::new(&get(inline, asb::DISPLAY_NAME))
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        );
+        assert_eq!(get(pdf, asb::DISPLAY_NAME), "Rechnung März.pdf");
+        assert_eq!(get(pdf, asb::IS_INLINE), "0");
+
+        let reference = get(pdf, asb::FILE_REFERENCE);
+        let (coll, uid, part) = parse_file_reference(&reference).unwrap();
+        assert_eq!((coll, uid), ("9", 42));
+        let (ctype, bytes) = attachment_content(MIXED.as_bytes(), part).unwrap();
+        assert_eq!(
+            (ctype.as_str(), bytes.as_slice()),
+            ("application/pdf", &b"%PDF-1.4\n"[..])
+        );
+        assert!(
+            attachment_content(MIXED.as_bytes(), 0).is_none(),
+            "the root is no attachment"
+        );
+        assert!(parse_file_reference("9:x:1").is_none());
+        assert!(parse_file_reference(":1:1").is_none());
     }
 }

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Backends, Context, HandlerError, Reply};
 use crate::hierarchy;
-use crate::imap::{Flags, ImapError, MailSession, Mailbox};
+use crate::imap::{Flags, FolderState, ImapError, MailSession, Mailbox};
 use crate::mail::{self, BodyPreference, Rendering};
 
 /// Sync `Status` values (MS-ASCMD 2.2.3.177.16).
@@ -267,6 +267,7 @@ impl Run<'_> {
         let render = Rendering {
             prefs: &render_prefs,
             ios: Rendering::is_ios(&self.ctx.device_type),
+            collection_id: &req.collection_id,
         };
         let mut responses = Vec::new();
         let mut applied = false;
@@ -292,24 +293,11 @@ impl Run<'_> {
             }
             st.uid_validity = fs.uid_validity;
 
-            let mut deletes = Vec::new();
-            let mut changes = Vec::new();
-            for (uid, flags) in &st.items {
-                match fs.window.get(uid) {
-                    None => deletes.push((*uid, fs.all.contains(uid))),
-                    Some(now) if now.0 & SYNCED_FLAGS != flags.0 & SYNCED_FLAGS => {
-                        changes.push((*uid, *now));
-                    }
-                    Some(_) => {}
-                }
-            }
-            let adds: Vec<u32> = fs
-                .window
-                .keys()
-                .rev()
-                .filter(|u| !st.items.contains_key(u))
-                .copied()
-                .collect();
+            let Pending {
+                deletes,
+                changes,
+                adds,
+            } = pending(st, &fs);
 
             let window = match req.window_size {
                 None => DEFAULT_WINDOW,
@@ -450,6 +438,51 @@ enum Synced {
     Invalid,
 }
 
+/// Server changes the device has not seen yet.
+pub(crate) struct Pending {
+    /// UIDs to delete, with `true` when the message still exists (outside
+    /// the filter window: SoftDelete).
+    pub deletes: Vec<(u32, bool)>,
+    /// UIDs whose Read or Flag state changed, with the new flags.
+    pub changes: Vec<(u32, Flags)>,
+    /// New UIDs, newest first.
+    pub adds: Vec<u32>,
+}
+
+impl Pending {
+    /// Number of changes.
+    pub fn len(&self) -> usize {
+        self.deletes.len() + self.changes.len() + self.adds.len()
+    }
+}
+
+/// Compares what the device holds with the mailbox.
+pub(crate) fn pending(st: &CollectionState, fs: &FolderState) -> Pending {
+    let mut deletes = Vec::new();
+    let mut changes = Vec::new();
+    for (uid, flags) in &st.items {
+        match fs.window.get(uid) {
+            None => deletes.push((*uid, fs.all.contains(uid))),
+            Some(now) if now.0 & SYNCED_FLAGS != flags.0 & SYNCED_FLAGS => {
+                changes.push((*uid, *now));
+            }
+            Some(_) => {}
+        }
+    }
+    let adds = fs
+        .window
+        .keys()
+        .rev()
+        .filter(|u| !st.items.contains_key(u))
+        .copied()
+        .collect();
+    Pending {
+        deletes,
+        changes,
+        adds,
+    }
+}
+
 fn known_uid(st: &CollectionState, server_id: &str) -> Option<u32> {
     server_id
         .parse::<u32>()
@@ -459,7 +492,7 @@ fn known_uid(st: &CollectionState, server_id: &str) -> Option<u32> {
 
 /// The first day inside the window of a FilterType (Z-Push
 /// `Utils::GetFiltertypeInterval`); `None` syncs everything.
-fn cutoff(filter_type: u8) -> Option<NaiveDate> {
+pub(crate) fn cutoff(filter_type: u8) -> Option<NaiveDate> {
     let days = match filter_type {
         1 => 1,
         2 => 3,
@@ -518,7 +551,7 @@ fn flag_value(e: &Element) -> bool {
     e.text().is_none_or(|t| t.trim() != "0")
 }
 
-fn parse_options(o: &Element) -> SyncOptions {
+pub(crate) fn parse_options(o: &Element) -> SyncOptions {
     let mut opts = SyncOptions::default();
     for e in o.elements() {
         match (e.page, e.tag) {

@@ -1,6 +1,9 @@
 //! ActiveSync command handlers.
 
 pub mod foldersync;
+pub mod getitemestimate;
+pub mod itemoperations;
+pub mod moveitems;
 pub mod provision;
 pub mod sync;
 
@@ -105,6 +108,9 @@ pub async fn dispatch(
             .map(Reply::Wbxml),
         Command::FolderSync => foldersync::handle(ctx, backends, body).await,
         Command::Sync => sync::handle(ctx, backends, body).await,
+        Command::ItemOperations => itemoperations::handle(ctx, backends, body).await,
+        Command::MoveItems => moveitems::handle(ctx, backends, body).await,
+        Command::GetItemEstimate => getitemestimate::handle(ctx, backends, body).await,
         _ => Ok(Reply::NotImplemented),
     }
 }
