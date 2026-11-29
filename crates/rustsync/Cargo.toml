@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+rustsync-eas = { path = "../eas" }
 rustsync-wbxml = { path = "../wbxml" }
 
 [lints]

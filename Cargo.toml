@@ -19,6 +19,8 @@ pedantic = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 expect_used = "warn"
 module_name_repetitions = "allow"
+# Protocol names (FolderSync, SyncKey, ...) are CamelCase prose, not code.
+doc_markdown = "allow"
 
 [profile.release]
 lto = "thin"
