@@ -346,7 +346,7 @@ mod tests {
                 .server_id
                 .as_str()]
         );
-        assert!(ch.updated.is_empty());
+        assert_eq!(ch.updated, [] as [&super::Folder; 0]);
         assert_eq!(diff(&after, &after).count(), 0);
     }
 }

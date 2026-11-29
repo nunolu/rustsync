@@ -280,10 +280,8 @@ pub fn decode_mutf7(name: &str) -> String {
             out.push('&');
         } else {
             let decoded = engine.decode(chunk).ok().and_then(|bytes| {
-                let units: Vec<u16> = bytes
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
+                let (pairs, _) = bytes.as_chunks::<2>();
+                let units: Vec<u16> = pairs.iter().map(|c| u16::from_be_bytes(*c)).collect();
                 (bytes.len() % 2 == 0)
                     .then(|| String::from_utf16(&units).ok())
                     .flatten()

@@ -276,7 +276,7 @@ mod tests {
             (r.status.as_str(), r.key.as_deref(), r.headers),
             ("1", Some("1"), false)
         );
-        assert!(changes(&r.doc).is_empty());
+        assert_eq!(changes(&r.doc), []);
 
         // A folder was deleted and one created.
         *mail.0.lock().unwrap() = Some(vec![
@@ -299,7 +299,7 @@ mod tests {
         // Key 2 is now current and clean.
         let r = run(&state, &mail, Some(request("2"))).await;
         assert_eq!(r.key.as_deref(), Some("2"));
-        assert!(changes(&r.doc).is_empty());
+        assert_eq!(changes(&r.doc), []);
     }
 
     #[tokio::test]
