@@ -1,5 +1,35 @@
 # rustsync
 
-A native Exchange ActiveSync gateway in Rust for IMAP, SMTP, CalDAV and CardDAV servers.
+A native Exchange ActiveSync gateway in Rust. Phones, tablets and Outlook sync mail,
+calendar and contacts through it, while your existing servers keep the data: IMAP
+(Dovecot), SMTP submission (Postfix) and CalDAV/CardDAV. It is built to sit next to
+an ISPConfig 3 mail server without changing it.
 
-Licensed under the GNU Affero General Public License v3.0. See [LICENSE](LICENSE).
+**Status:** early groundwork. Not usable yet. See [docs/plan.md](docs/plan.md).
+
+## Why
+
+PHP gateways such as Z-Push hold one PHP worker per phone for every push (Ping)
+request, often for an hour at a time. rustsync handles each parked device as a small
+async task, so push for many devices fits in one small process.
+
+## Scope
+
+- ActiveSync 14.0, 14.1, 16.0 and 16.1
+- IMAP, SMTP submission, CalDAV, CardDAV
+- Behaviour ported from Z-Push 2.7.7 ([docs/reference.md](docs/reference.md))
+
+## Building
+
+```sh
+cargo build --release
+cargo test --workspace
+```
+
+Requires Rust 1.85 or newer.
+
+## Licence
+
+GNU Affero General Public License v3.0 only. See [LICENSE](LICENSE). rustsync ports
+logic from [Z-Push](https://github.com/Z-Hub/Z-Push) (AGPL-3.0). "Z-Push" is a
+trademark of Zarafa BV; rustsync is not affiliated with or endorsed by it.

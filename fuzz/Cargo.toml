@@ -1,0 +1,23 @@
+[package]
+name = "rustsync-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rustsync-wbxml = { path = "../crates/wbxml" }
+
+[[bin]]
+name = "wbxml_decode"
+path = "fuzz_targets/wbxml_decode.rs"
+test = false
+doc = false
+bench = false
+
+# Keep the fuzz crate out of the main workspace.
+[workspace]

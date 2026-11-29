@@ -1,0 +1,15 @@
+[package]
+name = "rustsync"
+description = "Native Exchange ActiveSync gateway for IMAP, SMTP, CalDAV and CardDAV"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rustsync-wbxml = { path = "../wbxml" }
+
+[lints]
+workspace = true
