@@ -42,6 +42,17 @@ pub struct DavConfig {
     /// Name of the address book created for users who have none.
     #[serde(default = "default_contacts_name")]
     pub contacts_name: String,
+    /// Name of the calendar created for users who have none.
+    #[serde(default = "default_calendar_name")]
+    pub calendar_name: String,
+    /// Name of the task list created for users who have none.
+    #[serde(default = "default_tasks_name")]
+    pub tasks_name: String,
+    /// IANA zone for all-day items and times without a zone (before
+    /// ActiveSync 16.0, devices see all-day items in it). Default: the
+    /// server's zone.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Seconds between checks of address books and calendars while a
     /// device waits for changes (DAV has no push).
     #[serde(default = "default_poll_interval")]
@@ -53,6 +64,9 @@ impl Default for DavConfig {
         Self {
             url: "http://127.0.0.1:5232/".into(),
             contacts_name: default_contacts_name(),
+            calendar_name: default_calendar_name(),
+            tasks_name: default_tasks_name(),
+            timezone: None,
             poll_interval: default_poll_interval(),
         }
     }
@@ -60,6 +74,14 @@ impl Default for DavConfig {
 
 fn default_contacts_name() -> String {
     "Contacts".into()
+}
+
+fn default_calendar_name() -> String {
+    "Calendar".into()
+}
+
+fn default_tasks_name() -> String {
+    "Tasks".into()
 }
 
 fn default_poll_interval() -> u64 {

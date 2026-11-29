@@ -26,8 +26,13 @@ security = "starttls"
 # against the same Dovecot, so users log in with their mail address and
 # password. Leave this section out to sync mail only.
 url = "http://127.0.0.1:5232/"
-# Name of the address book created for a user who has none yet.
+# Names of the address book and calendar created for a user who has none
+# yet (the calendar holds events and tasks).
 contacts_name = "Contacts"
+calendar_name = "Calendar"
+# Time zone for all-day events and times without a zone; devices before
+# ActiveSync 16.0 see all-day events in it. Default: the server's zone.
+# timezone = "Europe/Luxembourg"
 # DAV has no push: while a device waits, its address books and calendars
 # are checked this often (seconds).
 poll_interval = 60

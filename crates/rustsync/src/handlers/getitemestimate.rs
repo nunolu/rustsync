@@ -12,7 +12,9 @@
 use rustsync_eas::codepage::{air_sync as s, get_item_estimate as gie};
 use rustsync_wbxml::Element;
 
-use super::sync::{CollectionState, DavState, cutoff, dav_pending, parse_options, pending};
+use super::sync::{
+    CollectionState, DavState, cutoff, dav_pending, dav_range, parse_options, pending,
+};
 use super::{Backends, Context, HandlerError, Reply};
 use crate::dav::Collection;
 use crate::hierarchy::Target;
@@ -159,7 +161,13 @@ async fn dav_estimate(
         if ctag.is_some() && ctag == st.ctag {
             return Ok(0);
         }
-        let listing = dav.list(login, &coll.href, None).await?;
+        let listing = dav
+            .list(
+                login,
+                coll,
+                dav_range(coll.kind, st.options.filter_type).as_ref(),
+            )
+            .await?;
         Ok::<_, crate::dav::DavError>(dav_pending(&st, &listing).len())
     }
     .await;

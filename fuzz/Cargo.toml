@@ -52,3 +52,10 @@ bench = false
 
 # Keep the fuzz crate out of the main workspace.
 [workspace]
+
+[[bin]]
+name = "ical_convert"
+path = "fuzz_targets/ical_convert.rs"
+test = false
+doc = false
+bench = false

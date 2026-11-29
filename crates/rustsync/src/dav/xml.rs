@@ -378,6 +378,39 @@ pub fn mkcol_addressbook(name: &str) -> String {
     )
 }
 
+/// MKCALENDAR body for a calendar of the given components (RFC 4791 5.3.1).
+#[must_use]
+pub fn mkcalendar(name: &str, comps: &[&str]) -> String {
+    let mut set = String::new();
+    for c in comps {
+        set.push_str(r#"<c:comp name=""#);
+        set.push_str(&escape(c));
+        set.push_str(r#""/>"#);
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop>
+<d:displayname>{}</d:displayname><c:supported-calendar-component-set>{set}</c:supported-calendar-component-set>
+</d:prop></d:set></c:mkcalendar>"#,
+        escape(name)
+    )
+}
+
+/// A calendar-query REPORT for the ETags of one component type, from
+/// `start` on (RFC 4791 7.8).
+#[must_use]
+pub fn calendar_query(comp: &str, start: Option<&str>) -> String {
+    let range = start.map_or_else(String::new, |s| {
+        format!(r#"<c:time-range start="{}"/>"#, escape(s))
+    });
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/></d:prop>
+<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="{}">{range}</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#,
+        escape(comp)
+    )
+}
+
 /// `addressbook-multiget` or `calendar-multiget` for `hrefs`.
 #[must_use]
 pub fn multiget(calendar: bool, hrefs: &[String]) -> String {

@@ -12,8 +12,9 @@
 //!   server error.
 //! - A folder the device has not synced yet is reported as changed at once,
 //!   so the device syncs it; an unknown folder id asks for FolderSync.
-//! - Folders of other classes than Email are ignored until calendar and
-//!   contacts arrive (Z-Push ignores classes that do not match too).
+//! - Mail folders of other classes than Email are ignored (Z-Push ignores
+//!   classes that do not match too); address books, calendars and task
+//!   lists are polled every `[dav] poll_interval`.
 //! - A newer Ping from the device ends the older one with Status 1.
 //!
 //! The bounds are configurable (`[push]`, default 60 to 3540 seconds, as

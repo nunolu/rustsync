@@ -20,6 +20,7 @@ use super::{
     encode_path, normalize_href,
 };
 use crate::config::DavConfig;
+use crate::tz::Zone;
 
 /// Longest a request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -38,6 +39,9 @@ pub struct DavClient {
     base: String,
     /// Display names for collections rustsync creates.
     contacts_name: String,
+    calendar_name: String,
+    tasks_name: String,
+    zone: Zone,
     tls: TlsConnector,
 }
 
@@ -65,7 +69,7 @@ impl DavClient {
     /// # Errors
     ///
     /// Returns [`DavError::Config`] if the URL is not an `http` or `https`
-    /// URL with a host.
+    /// URL with a host, or the time zone is unknown.
     pub fn new(config: &DavConfig) -> Result<Self, DavError> {
         let uri: http::Uri = config
             .url
@@ -97,12 +101,20 @@ impl DavClient {
         let tls = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        let zone = match &config.timezone {
+            Some(name) => Zone::named(name)
+                .ok_or_else(|| DavError::Config(format!("unknown time zone {name}")))?,
+            None => Zone::system(),
+        };
         Ok(Self {
             https,
             host,
             port,
             base,
             contacts_name: config.contacts_name.clone(),
+            calendar_name: config.calendar_name.clone(),
+            tasks_name: config.tasks_name.clone(),
+            zone,
             tls: TlsConnector::from(Arc::new(tls)),
         })
     }
@@ -274,33 +286,73 @@ impl DavClient {
                 found.extend(collections_of(r));
             }
         }
+        // ActiveSync devices expect a default folder of each kind.
+        let home = home_paths[0].clone();
         if !found.iter().any(|c| c.kind == Kind::Contacts) {
-            let home = &home_paths[0];
             let href = format!("{home}contacts/");
             tracing::info!(user = %login.user, %href, "creating the default address book");
-            let r = self
-                .send(
-                    login,
-                    "MKCOL",
-                    &href,
-                    &[],
-                    Some((
-                        "application/xml; charset=utf-8",
-                        xml::mkcol_addressbook(&self.contacts_name),
-                    )),
-                )
-                .await?;
-            if !r.status.is_success() && r.status.as_u16() != 405 {
-                return Err(DavError::Status(r.status.as_u16()));
-            }
+            let body = xml::mkcol_addressbook(&self.contacts_name);
+            self.create(login, "MKCOL", &href, body).await?;
             found.push(Collection {
                 href,
                 name: self.contacts_name.clone(),
                 kind: Kind::Contacts,
             });
         }
+        if !found.iter().any(|c| c.kind == Kind::Calendar) {
+            let href = format!("{home}calendar/");
+            tracing::info!(user = %login.user, %href, "creating the default calendar");
+            let body = xml::mkcalendar(&self.calendar_name, &["VEVENT", "VTODO"]);
+            self.create(login, "MKCALENDAR", &href, body).await?;
+            for kind in [Kind::Calendar, Kind::Tasks] {
+                if kind == Kind::Calendar || !found.iter().any(|c| c.kind == Kind::Tasks) {
+                    found.push(Collection {
+                        href: href.clone(),
+                        name: self.calendar_name.clone(),
+                        kind,
+                    });
+                }
+            }
+        }
+        if !found.iter().any(|c| c.kind == Kind::Tasks) {
+            let href = format!("{home}tasks/");
+            tracing::info!(user = %login.user, %href, "creating the default task list");
+            let body = xml::mkcalendar(&self.tasks_name, &["VTODO"]);
+            self.create(login, "MKCALENDAR", &href, body).await?;
+            found.push(Collection {
+                href,
+                name: self.tasks_name.clone(),
+                kind: Kind::Tasks,
+            });
+        }
         found.sort_by(|a, b| a.href.cmp(&b.href));
         Ok(found)
+    }
+}
+
+impl DavClient {
+    /// Creates a collection; one that exists already (405) is fine.
+    async fn create(
+        &self,
+        login: Login<'_>,
+        method: &str,
+        href: &str,
+        body: String,
+    ) -> Result<(), DavError> {
+        let r = self
+            .send(
+                login,
+                method,
+                href,
+                &[],
+                Some(("application/xml; charset=utf-8", body)),
+            )
+            .await?;
+        if r.status.is_success() || r.status.as_u16() == 405 {
+            Ok(())
+        } else {
+            Err(DavError::Status(r.status.as_u16()))
+        }
     }
 }
 
@@ -394,6 +446,10 @@ fn etag_of(headers: &HeaderMap) -> Option<String> {
 }
 
 impl DavStore for DavClient {
+    fn zone(&self) -> Zone {
+        self.zone.clone()
+    }
+
     fn collections<'a>(&'a self, login: Login<'a>) -> DavFuture<'a, Vec<Collection>> {
         Box::pin(self.discover(login))
     }
@@ -412,19 +468,20 @@ impl DavStore for DavClient {
     fn list<'a>(
         &'a self,
         login: Login<'a>,
-        href: &'a str,
+        collection: &'a Collection,
         range: Option<&'a TimeRange>,
     ) -> DavFuture<'a, Vec<Resource>> {
         Box::pin(async move {
-            let responses = match range {
+            let href = collection.href.as_str();
+            let comp = match collection.kind {
+                Kind::Contacts => None,
+                Kind::Calendar => Some("VEVENT"),
+                Kind::Tasks => Some("VTODO"),
+            };
+            let responses = match comp {
                 None => self.propfind(login, href, "1", xml::PROPFIND_ETAGS).await?,
-                Some(r) => {
-                    let body = format!(
-                        r#"<?xml version="1.0" encoding="utf-8"?>
-<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/></d:prop>
-<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#,
-                        xml::escape(&r.start)
-                    );
+                Some(comp) => {
+                    let body = xml::calendar_query(comp, range.map(|r| r.start.as_str()));
                     self.report(login, href, "1", body).await?
                 }
             };

@@ -90,5 +90,7 @@ jobs:
         working-directory: fuzz
       - run: cargo fuzz run vcard_convert -- -max_total_time=60
         working-directory: fuzz
+      - run: cargo fuzz run ical_convert -- -max_total_time=60
+        working-directory: fuzz
       - run: cargo fuzz run dav_xml -- -max_total_time=60
         working-directory: fuzz

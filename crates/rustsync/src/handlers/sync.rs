@@ -50,7 +50,7 @@ use crate::push::{self, Outcome, Watched};
 
 mod dav;
 
-pub use dav::{DavItem, DavState, dav_pending};
+pub use dav::{DavItem, DavState, dav_pending, dav_range};
 
 /// Sync `Status` values (MS-ASCMD 2.2.3.177.16).
 mod status {
@@ -119,9 +119,13 @@ enum DeviceCommand {
         flagged: Option<bool>,
         /// The ApplicationData (contacts, calendar items).
         data: Option<Element>,
+        /// The occurrence of a recurring event (16.x).
+        instance_id: Option<String>,
     },
     Delete {
         server_id: String,
+        /// The occurrence of a recurring event (16.x).
+        instance_id: Option<String>,
     },
     Add {
         client_id: String,
@@ -656,7 +660,7 @@ impl Run<'_> {
                 st.items.insert(uid, flags);
                 Ok(None)
             }
-            DeviceCommand::Delete { server_id } => {
+            DeviceCommand::Delete { server_id, .. } => {
                 let Some(uid) = known_uid(st, server_id) else {
                     return Ok(failed(s::DELETE, server_id, status::OBJECT_NOT_FOUND));
                 };
@@ -878,6 +882,17 @@ pub(crate) fn parse_options(o: &Element) -> SyncOptions {
     opts
 }
 
+/// `airsyncbase:InstanceId` of a Change or Delete.
+fn instance(c: &Element) -> Option<String> {
+    c.child(
+        rustsync_eas::codepage::air_sync_base::PAGE,
+        rustsync_eas::codepage::air_sync_base::INSTANCE_ID,
+    )
+    .and_then(Element::text)
+    .map(|t| t.trim().to_owned())
+    .filter(|t| !t.is_empty())
+}
+
 fn parse_commands(cmds: &Element) -> Vec<DeviceCommand> {
     let mut out = Vec::new();
     for c in cmds.elements().filter(|e| e.page == s::PAGE) {
@@ -903,10 +918,12 @@ fn parse_commands(cmds: &Element) -> Vec<DeviceCommand> {
                     read,
                     flagged,
                     data: data.cloned(),
+                    instance_id: instance(c),
                 });
             }
             s::DELETE => out.push(DeviceCommand::Delete {
                 server_id: id(s::SERVER_ID),
+                instance_id: instance(c),
             }),
             s::ADD => out.push(DeviceCommand::Add {
                 client_id: id(s::CLIENT_ID),

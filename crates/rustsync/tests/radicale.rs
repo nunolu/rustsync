@@ -4,7 +4,12 @@
 //! its URL (`http://127.0.0.1:5232/`). Without the variable the tests pass
 //! without doing anything, so `cargo test` works anywhere.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    missing_docs
+)]
 
 use rustsync::config::{DavConfig, ImapConfig, ImapSecurity, PushConfig};
 use rustsync::dav::client::DavClient;
@@ -14,7 +19,9 @@ use rustsync::hierarchy::dav_key;
 use rustsync::imap::ImapConnector;
 use rustsync::push::Push;
 use rustsync::state::{DeviceKey, StateStore};
-use rustsync_eas::codepage::{air_sync as s, contacts as c};
+use rustsync_eas::codepage::{
+    air_sync as s, air_sync_base as asb, calendar as cal, contacts as c, tasks as tk,
+};
 use rustsync_eas::{Command, ProtocolVersion};
 use rustsync_wbxml::Element;
 
@@ -148,11 +155,7 @@ async fn discovery_creates_one_address_book() {
     );
     let after = env.dav.ctag(env.login(), &books[0].href).await.unwrap();
     assert_ne!(before, after);
-    let list = env
-        .dav
-        .list(env.login(), &books[0].href, None)
-        .await
-        .unwrap();
+    let list = env.dav.list(env.login(), books[0], None).await.unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(Some(&list[0].etag), etag.as_ref());
     let got = env
@@ -165,11 +168,7 @@ async fn discovery_creates_one_address_book() {
         .delete(env.login(), &href, etag.as_deref())
         .await
         .unwrap();
-    let left = env
-        .dav
-        .list(env.login(), &books[0].href, None)
-        .await
-        .unwrap();
+    let left = env.dav.list(env.login(), books[0], None).await.unwrap();
     assert_eq!(left.len(), 0, "{left:?}");
 }
 
@@ -250,7 +249,7 @@ async fn contacts_sync_both_ways() {
     assert_eq!(field(added, s::PAGE, s::STATUS).as_deref(), Some("1"));
     assert!(resp.child(s::PAGE, s::CHANGE).is_none(), "change succeeded");
 
-    let list = env.dav.list(env.login(), &book.href, None).await.unwrap();
+    let list = env.dav.list(env.login(), &book, None).await.unwrap();
     assert_eq!(list.len(), 2);
     let hrefs: Vec<String> = list.iter().map(|r| r.href.clone()).collect();
     let objects = env.dav.fetch(env.login(), &book, &hrefs).await.unwrap();
@@ -278,8 +277,215 @@ async fn contacts_sync_both_ways() {
         .with(Element::new(s::PAGE, s::SERVER_ID).with(rc_id.as_str()));
     let key = field(&r, s::PAGE, s::SYNC_KEY).unwrap();
     env.sync(&id, &key, vec![del]).await;
-    let list = env.dav.list(env.login(), &book.href, None).await.unwrap();
+    let list = env.dav.list(env.login(), &book, None).await.unwrap();
     assert_eq!(list.len(), 1);
+}
+
+#[tokio::test]
+async fn discovery_creates_a_calendar_for_events_and_tasks() {
+    let Some(env) = env("caldisc") else {
+        return;
+    };
+    let found = env.dav.collections(env.login()).await.unwrap();
+    let href = format!("/{}/calendar/", env.user);
+    for kind in [Kind::Calendar, Kind::Tasks] {
+        let c: Vec<_> = found.iter().filter(|c| c.kind == kind).collect();
+        assert_eq!(c.len(), 1, "{found:?}");
+        assert_eq!(c[0].href, href);
+        assert_eq!(c[0].name, "Calendar");
+    }
+    assert_eq!(env.dav.collections(env.login()).await.unwrap(), found);
+}
+
+#[tokio::test]
+async fn calendar_and_tasks_sync_both_ways() {
+    let Some(env) = env("calsync") else {
+        return;
+    };
+    let colls = env.dav.collections(env.login()).await.unwrap();
+    let calendar = colls
+        .iter()
+        .find(|c| c.kind == Kind::Calendar)
+        .unwrap()
+        .clone();
+    let tasks = colls
+        .iter()
+        .find(|c| c.kind == Kind::Tasks)
+        .unwrap()
+        .clone();
+    let keys = vec![
+        dav_key(Kind::Calendar, &calendar.href),
+        dav_key(Kind::Tasks, &tasks.href),
+    ];
+    let ids = env.state.folder_ids(&env.user, keys.clone()).await.unwrap();
+    let (cal_id, task_id) = (ids[&keys[0]].to_string(), ids[&keys[1]].to_string());
+
+    // Roundcube's weekly meeting and a to-do in the same calendar.
+    let series = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Roundcube//EN\r\n\
+BEGIN:VTIMEZONE\r\nTZID:Europe/Luxembourg\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n\
+BEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n\
+TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\nUID:rc-series\r\nDTSTAMP:20261101T100000Z\r\n\
+DTSTART;TZID=Europe/Luxembourg:20261102T090000\r\nDTEND;TZID=Europe/Luxembourg:20261102T093000\r\n\
+SUMMARY:Stand-up\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nX-RC-EXTRA:kept\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    env.dav
+        .put(
+            env.login(),
+            &format!("{}rc-series.ics", calendar.href),
+            Kind::Calendar,
+            series,
+            None,
+        )
+        .await
+        .unwrap();
+    let todo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:rc-todo\r\n\
+DTSTAMP:20261101T100000Z\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20261205\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    env.dav
+        .put(
+            env.login(),
+            &format!("{}rc-todo.ics", calendar.href),
+            Kind::Tasks,
+            todo,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let r = env.sync(&cal_id, "0", vec![]).await;
+    let r = env
+        .sync(&cal_id, &field(&r, s::PAGE, s::SYNC_KEY).unwrap(), vec![])
+        .await;
+    let adds: Vec<&Element> = r.child(s::PAGE, s::COMMANDS).unwrap().elements().collect();
+    assert_eq!(adds.len(), 1, "only the event");
+    let data = adds[0].child(s::PAGE, s::DATA).unwrap();
+    assert_eq!(
+        field(data, cal::PAGE, cal::SUBJECT).as_deref(),
+        Some("Stand-up")
+    );
+    assert_eq!(
+        field(data, cal::PAGE, cal::START_TIME).as_deref(),
+        Some("20261102T080000Z")
+    );
+    let series_id = field(adds[0], s::PAGE, s::SERVER_ID).unwrap();
+
+    let tr = env.sync(&task_id, "0", vec![]).await;
+    let tr = env
+        .sync(&task_id, &field(&tr, s::PAGE, s::SYNC_KEY).unwrap(), vec![])
+        .await;
+    let tadds: Vec<&Element> = tr.child(s::PAGE, s::COMMANDS).unwrap().elements().collect();
+    assert_eq!(tadds.len(), 1, "only the to-do");
+    let tdata = tadds[0].child(s::PAGE, s::DATA).unwrap();
+    assert_eq!(
+        field(tdata, tk::PAGE, tk::SUBJECT).as_deref(),
+        Some("Buy milk")
+    );
+    assert_eq!(
+        field(tdata, tk::PAGE, tk::DUE_DATE).as_deref(),
+        Some("2026-12-05T00:00:00.000Z")
+    );
+
+    // From the device: a new event, one occurrence moved.
+    let new = Element::new(s::PAGE, s::ADD)
+        .with(Element::new(s::PAGE, s::CLIENT_ID).with("n1"))
+        .with(
+            Element::new(s::PAGE, s::DATA)
+                .with(Element::new(cal::PAGE, cal::SUBJECT).with("Dentist"))
+                .with(Element::new(cal::PAGE, cal::START_TIME).with("20261203T090000Z"))
+                .with(Element::new(cal::PAGE, cal::END_TIME).with("20261203T100000Z"))
+                .with(Element::new(cal::PAGE, cal::REMINDER).with("30")),
+        );
+    let moved = Element::new(s::PAGE, s::CHANGE)
+        .with(Element::new(s::PAGE, s::SERVER_ID).with(series_id.as_str()))
+        .with(Element::new(asb::PAGE, asb::INSTANCE_ID).with("20261109T080000Z"))
+        .with(
+            Element::new(s::PAGE, s::DATA)
+                .with(Element::new(cal::PAGE, cal::START_TIME).with("20261109T090000Z"))
+                .with(Element::new(cal::PAGE, cal::END_TIME).with("20261109T093000Z")),
+        );
+    let key = field(&r, s::PAGE, s::SYNC_KEY).unwrap();
+    let r = env.sync(&cal_id, &key, vec![new, moved]).await;
+    let resp = r.child(s::PAGE, s::RESPONSES).unwrap();
+    let added = resp.child(s::PAGE, s::ADD).unwrap();
+    assert_eq!(field(added, s::PAGE, s::STATUS).as_deref(), Some("1"));
+    assert!(
+        added
+            .child(s::PAGE, s::DATA)
+            .and_then(|d| d.child(cal::PAGE, cal::UID))
+            .is_some()
+    );
+    assert!(resp.child(s::PAGE, s::CHANGE).is_none(), "change succeeded");
+
+    let list = env.dav.list(env.login(), &calendar, None).await.unwrap();
+    assert_eq!(list.len(), 2, "events only: {list:?}");
+    let hrefs: Vec<String> = list.iter().map(|r| r.href.clone()).collect();
+    let objects = env.dav.fetch(env.login(), &calendar, &hrefs).await.unwrap();
+    let stored = objects
+        .iter()
+        .find(|o| o.href.ends_with("rc-series.ics"))
+        .unwrap();
+    assert!(stored.data.contains("X-RC-EXTRA:kept"), "{}", stored.data);
+    assert!(
+        stored
+            .data
+            .contains("RECURRENCE-ID;TZID=Europe/Luxembourg:20261109T090000"),
+        "{}",
+        stored.data
+    );
+    let dentist = objects
+        .iter()
+        .find(|o| !o.href.ends_with("rc-series.ics"))
+        .unwrap();
+    assert!(dentist.data.contains("SUMMARY:Dentist"), "{}", dentist.data);
+
+    // A time range (FilterType) still sees the series.
+    let range = rustsync::handlers::sync::dav_range(Kind::Calendar, 4);
+    let ranged = env
+        .dav
+        .list(env.login(), &calendar, range.as_ref())
+        .await
+        .unwrap();
+    assert!(
+        ranged.iter().any(|r| r.href.ends_with("rc-series.ics")),
+        "{ranged:?}"
+    );
+
+    // Nothing comes back to the device.
+    let key = field(&r, s::PAGE, s::SYNC_KEY).unwrap();
+    let r = env.sync(&cal_id, &key, vec![]).await;
+    assert!(
+        r.child(s::PAGE, s::COMMANDS).is_none(),
+        "own changes are not echoed"
+    );
+
+    // Complete the to-do.
+    let tkey = field(&tr, s::PAGE, s::SYNC_KEY).unwrap();
+    let done = Element::new(s::PAGE, s::CHANGE)
+        .with(
+            Element::new(s::PAGE, s::SERVER_ID)
+                .with(field(tadds[0], s::PAGE, s::SERVER_ID).unwrap().as_str()),
+        )
+        .with(
+            Element::new(s::PAGE, s::DATA)
+                .with(Element::new(tk::PAGE, tk::SUBJECT).with("Buy milk"))
+                .with(Element::new(tk::PAGE, tk::DUE_DATE).with("2026-12-05T00:00:00.000Z"))
+                .with(Element::new(tk::PAGE, tk::UTC_DUE_DATE).with("2026-12-04T23:00:00.000Z"))
+                .with(Element::new(tk::PAGE, tk::COMPLETE).with("1"))
+                .with(Element::new(tk::PAGE, tk::DATE_COMPLETED).with("2026-12-01T10:00:00.000Z")),
+        );
+    let tr = env.sync(&task_id, &tkey, vec![done]).await;
+    assert!(tr.child(s::PAGE, s::RESPONSES).is_none());
+    let got = env
+        .dav
+        .fetch(env.login(), &tasks, &[format!("{}rc-todo.ics", tasks.href)])
+        .await
+        .unwrap();
+    assert!(got[0].data.contains("STATUS:COMPLETED"), "{}", got[0].data);
+    assert!(
+        got[0].data.contains("DUE;VALUE=DATE:20261205"),
+        "{}",
+        got[0].data
+    );
 }
 
 struct NoSmtp;

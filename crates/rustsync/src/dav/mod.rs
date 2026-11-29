@@ -176,20 +176,26 @@ pub struct Login<'a> {
 
 /// Access to the user's address books and calendars.
 pub trait DavStore: Send + Sync {
-    /// The user's collections, creating a default address book if there is
-    /// none.
+    /// The zone for floating times and all-day items (`[dav] timezone`).
+    fn zone(&self) -> crate::tz::Zone {
+        crate::tz::Zone::utc()
+    }
+
+    /// The user's collections, creating a default address book, calendar
+    /// and task list if there is none.
     fn collections<'a>(&'a self, login: Login<'a>) -> DavFuture<'a, Vec<Collection>>;
 
     /// A tag that changes whenever the collection's content changes
     /// (`getctag` or `sync-token`); `None` if the server has neither.
     fn ctag<'a>(&'a self, login: Login<'a>, href: &'a str) -> DavFuture<'a, Option<String>>;
 
-    /// The members of a collection. With a range, only events that end
-    /// after its start.
+    /// The members of a collection of its kind: events of a calendar,
+    /// to-dos of a task list. With a range, only events that end after its
+    /// start.
     fn list<'a>(
         &'a self,
         login: Login<'a>,
-        href: &'a str,
+        collection: &'a Collection,
         range: Option<&'a TimeRange>,
     ) -> DavFuture<'a, Vec<Resource>>;
 

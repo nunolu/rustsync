@@ -20,6 +20,7 @@ http = "1.5.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 mail-parser = { version = "0.11.9", default-features = false, features = ["full_encoding"] }
 quick-xml = "0.42.0"
 ring = { version = "0.17.14", default-features = false }

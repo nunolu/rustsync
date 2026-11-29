@@ -26,7 +26,7 @@ use tokio::time::Instant;
 
 use crate::config::PushConfig;
 use crate::dav::{Collection, DavError};
-use crate::handlers::sync::{CollectionState, DavState, cutoff, dav_pending, pending};
+use crate::handlers::sync::{CollectionState, DavState, cutoff, dav_pending, dav_range, pending};
 use crate::handlers::{Backends, Context, HandlerError};
 use crate::hierarchy::Target;
 use crate::imap::{ImapError, MailSession, MailWatch, MailboxStat, WatchEvent};
@@ -430,7 +430,14 @@ async fn dav_check(
     if ctag.is_some() && (ctag == st.ctag || ctag.as_deref() == seen) {
         return Ok(Check::DavUnchanged(ctag));
     }
-    match dav.list(login, &coll.href, None).await {
+    match dav
+        .list(
+            login,
+            coll,
+            dav_range(coll.kind, st.options.filter_type).as_ref(),
+        )
+        .await
+    {
         Ok(listing) if dav_pending(&st, &listing).is_empty() => Ok(Check::DavUnchanged(ctag)),
         Ok(_) => Ok(Check::Changed),
         Err(e) => {

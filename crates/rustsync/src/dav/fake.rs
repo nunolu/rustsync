@@ -74,6 +74,20 @@ impl FakeDav {
         dav
     }
 
+    /// A server with an address book and a calendar `/u/calendar/` for
+    /// events and tasks.
+    pub fn with_calendar() -> Self {
+        let dav = Self::with_addressbook();
+        for kind in [Kind::Calendar, Kind::Tasks] {
+            dav.server().collections.push(Collection {
+                href: "/u/calendar/".into(),
+                name: "Calendar".into(),
+                kind,
+            });
+        }
+        dav
+    }
+
     /// The server content.
     pub fn server(&self) -> MutexGuard<'_, Server> {
         self.0.lock().unwrap()
@@ -106,9 +120,15 @@ impl DavStore for FakeDav {
     fn list<'a>(
         &'a self,
         _login: Login<'a>,
-        href: &'a str,
+        collection: &'a Collection,
         _range: Option<&'a TimeRange>,
     ) -> DavFuture<'a, Vec<Resource>> {
+        let href = collection.href.as_str();
+        let want = match collection.kind {
+            Kind::Contacts => "BEGIN:VCARD",
+            Kind::Calendar => "BEGIN:VEVENT",
+            Kind::Tasks => "BEGIN:VTODO",
+        };
         let mut s = self.server();
         s.log.push(format!("LIST {href}"));
         let r = s.check().and_then(|()| {
@@ -117,7 +137,7 @@ impl DavStore for FakeDav {
             }
             Ok(s.objects
                 .iter()
-                .filter(|(k, _)| k.starts_with(href))
+                .filter(|(k, (_, d))| k.starts_with(href) && d.contains(want))
                 .map(|(k, (e, _))| Resource {
                     href: k.clone(),
                     etag: e.clone(),

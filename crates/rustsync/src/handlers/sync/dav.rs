@@ -22,11 +22,10 @@ use rustsync_wbxml::Element;
 use serde::{Deserialize, Serialize};
 
 use super::{CollectionRequest, DeviceCommand, Run, SyncOptions, el, el_with, status, text};
-use crate::contact;
-use crate::dav::{Collection, DavError, Kind, Object, Resource, new_name};
+use crate::dav::{Collection, DavError, Kind, Object, Resource, TimeRange, new_name};
 use crate::handlers::HandlerError;
-use crate::mail::BodyPreference;
 use crate::vobject;
+use crate::{contact, event, task};
 
 /// One item on the device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,30 +118,107 @@ pub fn dav_pending(st: &DavState, listing: &[Resource]) -> DavPending {
     p
 }
 
+/// The time range a calendar's FilterType asks for (MS-ASCMD 2.2.3.69.2:
+/// 4 two weeks back, 5 one month, 6 three months, 7 six months).
+#[must_use]
+pub fn dav_range(kind: Kind, filter_type: u8) -> Option<TimeRange> {
+    if kind != Kind::Calendar {
+        return None;
+    }
+    let days: i64 = match filter_type {
+        4 => 14,
+        5 => 31,
+        6 => 92,
+        7 => 183,
+        _ => return None,
+    };
+    let start = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(days * 24))
+        .ok()?;
+    Some(TimeRange {
+        start: crate::tz::compact(start),
+    })
+}
+
 /// An object as `ApplicationData`; `None` if it cannot be read.
-fn to_device(kind: Kind, data: &str, prefs: &[BodyPreference]) -> Option<Element> {
+fn to_device(kind: Kind, data: &str, o: &event::Options<'_>) -> Option<Element> {
+    let obj = vobject::parse(data).ok()?;
     match kind {
-        Kind::Contacts => {
-            let card = vobject::parse(data).ok()?;
-            Some(contact::application_data(
-                &contact::from_vcard(&card).contact,
-                prefs,
-            ))
-        }
-        Kind::Calendar | Kind::Tasks => None,
+        Kind::Contacts => Some(contact::application_data(
+            &contact::from_vcard(&obj).contact,
+            o.prefs,
+        )),
+        Kind::Calendar => event::application_data(&obj, o),
+        Kind::Tasks => task::application_data(&obj, o),
     }
 }
 
-/// The device's `ApplicationData` as object text, merged into `old`.
-fn from_device(kind: Kind, data: &Element, old: Option<&str>, uid: &str) -> Option<String> {
+/// What the device sent, written into the stored object `old`.
+struct Written {
+    body: String,
+    /// The calendar item's UID.
+    uid: Option<String>,
+}
+
+/// The device's `ApplicationData` as object text, merged into `old`;
+/// `instance` is the occurrence a 16.x Change is for.
+fn from_device(
+    kind: Kind,
+    data: &Element,
+    old: Option<&str>,
+    uid: &str,
+    instance: Option<jiff::Timestamp>,
+    o: &event::Options<'_>,
+) -> Option<Written> {
+    let old = match old {
+        Some(text) => Some(vobject::parse(text).ok()?),
+        None => None,
+    };
     match kind {
         Kind::Contacts => {
-            let old = old.and_then(|o| vobject::parse(o).ok());
             let ct = contact::from_application_data(data);
-            Some(contact::to_vcard(&ct, old.as_ref(), uid).to_text())
+            Some(Written {
+                body: contact::to_vcard(&ct, old.as_ref(), uid).to_text(),
+                uid: None,
+            })
         }
-        Kind::Calendar | Kind::Tasks => None,
+        Kind::Calendar => {
+            let p = event::from_application_data(data);
+            let cal = event::to_vcalendar(&p, old.as_ref(), uid, instance, o)?;
+            Some(Written {
+                uid: event::uid(&cal),
+                body: cal.to_text(),
+            })
+        }
+        Kind::Tasks => {
+            let p = task::from_application_data(data);
+            Some(Written {
+                body: task::to_vcalendar(&p, old.as_ref(), uid, o).to_text(),
+                uid: None,
+            })
+        }
     }
+}
+
+/// A file name for a new calendar item from the device's ClientUid or
+/// UID, so that the same item sent twice is the same object.
+fn name_from_uid(kind: Kind, data: &Element) -> Option<String> {
+    use rustsync_eas::codepage::calendar as cal;
+    if kind != Kind::Calendar {
+        return None;
+    }
+    let uid = data
+        .child(cal::PAGE, cal::CLIENT_UID)
+        .or_else(|| data.child(cal::PAGE, cal::UID))
+        .and_then(Element::text)?;
+    let uid = uid.trim();
+    let safe = !uid.is_empty()
+        && uid.len() <= 200
+        && uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        && !uid.starts_with('.');
+    safe.then(|| format!("{uid}.{}", kind.extension()))
 }
 
 /// The UID for a new object: its file name without the extension.
@@ -257,6 +333,13 @@ impl Run<'_> {
         };
         let login = self.ctx.dav_login();
         let prefs = st.options.body_prefs.clone();
+        let zone = dav.zone();
+        let o = event::Options {
+            v16: self.ctx.version >= rustsync_eas::ProtocolVersion::V16_0,
+            user: &self.ctx.credentials.user,
+            zone: &zone,
+            prefs: &prefs,
+        };
 
         // Adds the newer key already has (a repeated request).
         let repeated: BTreeMap<String, u32> = if req
@@ -280,7 +363,7 @@ impl Run<'_> {
             match cmd {
                 DeviceCommand::Add { client_id, data } => {
                     applied = true;
-                    let (code, id) = if let Some(id) = repeated.get(client_id) {
+                    let (code, id, uid) = if let Some(id) = repeated.get(client_id) {
                         // Already created; the newer state has the item.
                         if let Some(n) = self
                             .backends
@@ -292,11 +375,11 @@ impl Run<'_> {
                             st.items.insert(*id, n);
                             st.next = st.next.max(id + 1);
                         }
-                        (status::SUCCESS, Some(*id))
+                        (status::SUCCESS, Some(*id), None)
                     } else {
                         match data {
-                            Some(d) => Self::dav_add(dav, login, coll, d, st).await?,
-                            None => (status::PROTOCOL_ERROR, None),
+                            Some(d) => Self::dav_add(dav, login, coll, d, st, &o).await?,
+                            None => (status::PROTOCOL_ERROR, None, None),
                         }
                     };
                     if let Some(id) = id {
@@ -306,37 +389,79 @@ impl Run<'_> {
                     if let Some(id) = id {
                         r = r.with(text(s::SERVER_ID, &id.to_string()));
                     }
-                    responses.push(r.with(text(s::STATUS, code)));
+                    r = r.with(text(s::STATUS, code));
+                    // 16.x: the server makes the UID and returns it
+                    // (MS-ASCAL 2.2.2.46).
+                    if let Some(uid) = uid.filter(|_| o.v16) {
+                        use rustsync_eas::codepage::calendar as cal;
+                        r = r.with(
+                            el(s::DATA).with(Element::new(cal::PAGE, cal::UID).with(uid.as_str())),
+                        );
+                    }
+                    responses.push(r);
                 }
                 DeviceCommand::Change {
-                    server_id, data, ..
+                    server_id,
+                    data,
+                    instance_id,
+                    ..
                 } => {
                     applied = true;
-                    let code = match (known(st, server_id), data) {
-                        (None, _) => status::OBJECT_NOT_FOUND,
-                        (Some(_), None) => status::PROTOCOL_ERROR,
-                        (Some(id), Some(d)) => {
-                            Self::dav_change(dav, login, coll, id, d, st).await?
+                    let instance = instance_id.as_deref().map(crate::tz::parse_device);
+                    let code = match (known(st, server_id), data, instance) {
+                        (None, _, _) => status::OBJECT_NOT_FOUND,
+                        (Some(_), None, _) | (Some(_), _, Some(None)) => status::PROTOCOL_ERROR,
+                        (Some(id), Some(d), instance) => {
+                            let edit = Edit::Change(d, instance.flatten());
+                            Self::dav_change(dav, login, coll, id, edit, st, &o).await?
                         }
                     };
                     if code != status::SUCCESS {
-                        responses.push(
-                            el(s::CHANGE)
-                                .with(text(s::SERVER_ID, server_id))
-                                .with(text(s::STATUS, code)),
-                        );
+                        let mut r = el(s::CHANGE).with(text(s::SERVER_ID, server_id));
+                        if let Some(i) = instance_id {
+                            r = r.with(instance_el(i));
+                        }
+                        responses.push(r.with(text(s::STATUS, code)));
                     }
                 }
-                DeviceCommand::Delete { server_id } => {
+                DeviceCommand::Delete {
+                    server_id,
+                    instance_id,
+                } => {
                     applied = true;
+                    let failed = |code: &str| {
+                        let mut r = el(s::DELETE).with(text(s::SERVER_ID, server_id));
+                        if let Some(i) = instance_id {
+                            r = r.with(instance_el(i));
+                        }
+                        r.with(text(s::STATUS, code))
+                    };
                     let Some(id) = known(st, server_id) else {
-                        responses.push(
-                            el(s::DELETE)
-                                .with(text(s::SERVER_ID, server_id))
-                                .with(text(s::STATUS, status::OBJECT_NOT_FOUND)),
-                        );
+                        responses.push(failed(status::OBJECT_NOT_FOUND));
                         continue;
                     };
+                    if let Some(i) = instance_id {
+                        // One occurrence (16.x): an EXDATE.
+                        let code = match crate::tz::parse_device(i) {
+                            Some(at) if coll.kind == Kind::Calendar => {
+                                Self::dav_change(
+                                    dav,
+                                    login,
+                                    coll,
+                                    id,
+                                    Edit::DeleteInstance(at),
+                                    st,
+                                    &o,
+                                )
+                                .await?
+                            }
+                            _ => status::PROTOCOL_ERROR,
+                        };
+                        if code != status::SUCCESS {
+                            responses.push(failed(code));
+                        }
+                        continue;
+                    }
                     if let Some(item) = st.items.get(&id) {
                         dav.delete(login, &item.href, None).await?;
                     }
@@ -349,7 +474,7 @@ impl Run<'_> {
                             .fetch(login, coll, std::slice::from_ref(&item.href))
                             .await?
                             .pop()
-                            .and_then(|o| to_device(coll.kind, &o.data, &prefs)),
+                            .and_then(|obj| to_device(coll.kind, &obj.data, &o)),
                         None => None,
                     };
                     let mut r = el(s::FETCH).with(text(s::SERVER_ID, server_id));
@@ -372,7 +497,8 @@ impl Run<'_> {
                 Err(e) => return Err(e.into()),
             };
             if ctag.is_none() || st.ctag != ctag {
-                let listing = dav.list(login, &coll.href, None).await?;
+                let range = dav_range(coll.kind, st.options.filter_type);
+                let listing = dav.list(login, coll, range.as_ref()).await?;
                 let pending = dav_pending(st, &listing);
                 st.ctag = None;
                 let total = pending.len();
@@ -430,7 +556,7 @@ impl Run<'_> {
                     let data = if loops.skip_item(device, cid, id) {
                         None
                     } else {
-                        to_device(coll.kind, &obj.data, &prefs)
+                        to_device(coll.kind, &obj.data, &o)
                     };
                     let Some(data) = data else {
                         tracing::warn!(href = %obj.href, "object not sent to the device");
@@ -468,18 +594,30 @@ impl Run<'_> {
         coll: &Collection,
         data: &Element,
         st: &mut DavState,
-    ) -> Result<(&'static str, Option<u32>), Failure> {
-        let href = format!("{}{}", coll.href, new_name(coll.kind));
-        let Some(body) = from_device(coll.kind, data, None, uid_of(&href)) else {
-            return Ok((status::CONVERSION_ERROR, None));
+        o: &event::Options<'_>,
+    ) -> Result<(&'static str, Option<u32>, Option<String>), Failure> {
+        let by_uid = name_from_uid(coll.kind, data);
+        let name = by_uid.clone().unwrap_or_else(|| new_name(coll.kind));
+        let href = format!("{}{name}", coll.href);
+        let Some(w) = from_device(coll.kind, data, None, uid_of(&href), None, o) else {
+            return Ok((status::CONVERSION_ERROR, None, None));
         };
-        let etag = match dav.put(login, &href, coll.kind, &body, None).await? {
-            Some(e) => e,
-            None => current_etag(dav, login, coll, &href).await?,
+        let etag = match dav.put(login, &href, coll.kind, &w.body, None).await {
+            Ok(Some(e)) => e,
+            Ok(None) => current_etag(dav, login, coll, &href).await?,
+            // The same item again (ClientUid, MS-ASCAL 2.2.2.13): it is
+            // the one already there.
+            Err(DavError::Conflict) if by_uid.is_some() => {
+                if let Some((id, _)) = st.items.iter().find(|(_, i)| i.href == href) {
+                    return Ok((status::SUCCESS, Some(*id), w.uid));
+                }
+                current_etag(dav, login, coll, &href).await?
+            }
+            Err(e) => return Err(e.into()),
         };
         let id = st.allocate();
         st.items.insert(id, DavItem { href, etag });
-        Ok((status::SUCCESS, Some(id)))
+        Ok((status::SUCCESS, Some(id), w.uid))
     }
 
     async fn dav_change(
@@ -487,8 +625,9 @@ impl Run<'_> {
         login: crate::dav::Login<'_>,
         coll: &Collection,
         id: u32,
-        data: &Element,
+        edit: Edit<'_>,
         st: &mut DavState,
+        o: &event::Options<'_>,
     ) -> Result<&'static str, Failure> {
         let Some(item) = st.items.get(&id).cloned() else {
             return Ok(status::OBJECT_NOT_FOUND);
@@ -500,7 +639,22 @@ impl Run<'_> {
         else {
             return Ok(status::OBJECT_NOT_FOUND);
         };
-        let Some(body) = from_device(coll.kind, data, Some(&old.data), uid_of(&item.href)) else {
+        let body = match edit {
+            Edit::Change(data, instance) => from_device(
+                coll.kind,
+                data,
+                Some(&old.data),
+                uid_of(&item.href),
+                instance,
+                o,
+            )
+            .map(|w| w.body),
+            Edit::DeleteInstance(at) => vobject::parse(&old.data)
+                .ok()
+                .and_then(|cal| event::delete_instance(&cal, at, o))
+                .map(|cal| cal.to_text()),
+        };
+        let Some(body) = body else {
             return Ok(status::CONVERSION_ERROR);
         };
         let etag = match dav
@@ -523,6 +677,22 @@ impl Run<'_> {
         st.broken.remove(&id);
         Ok(status::SUCCESS)
     }
+}
+
+/// A change to a stored object.
+enum Edit<'a> {
+    /// New data, for the whole item or one occurrence.
+    Change(&'a Element, Option<jiff::Timestamp>),
+    /// Removes one occurrence.
+    DeleteInstance(jiff::Timestamp),
+}
+
+fn instance_el(id: &str) -> Element {
+    Element::new(
+        rustsync_eas::codepage::air_sync_base::PAGE,
+        rustsync_eas::codepage::air_sync_base::INSTANCE_ID,
+    )
+    .with(id)
 }
 
 /// The ETag of an object, for servers that answer a PUT without one.
@@ -854,5 +1024,160 @@ mod tests {
         env.dav.server().collections.clear();
         let r = sync(&env, request(&env, &key, vec![])).await;
         assert_eq!(get(&r, s::STATUS), "12");
+    }
+
+    async fn calendar_env() -> (Env, String) {
+        let state = StateStore::in_memory().unwrap();
+        let cal = dav_key(Kind::Calendar, "/u/calendar/");
+        let tasks = dav_key(Kind::Tasks, "/u/calendar/");
+        let ids = state
+            .folder_ids("nuno@example.org", vec![cal.clone(), tasks.clone()])
+            .await
+            .unwrap();
+        let env = Env {
+            state,
+            mail: FakeMail::with_mailboxes(&[("INBOX", None)]),
+            dav: FakeDav::with_calendar(),
+            push: crate::push::Push::new(crate::config::PushConfig::default()),
+            id: ids[&cal].to_string(),
+        };
+        (env, ids[&tasks].to_string())
+    }
+
+    const SERIES: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:series\r\n\
+        DTSTART:20261102T080000Z\r\nDTEND:20261102T083000Z\r\nSUMMARY:Stand-up\r\n\
+        RRULE:FREQ=WEEKLY;BYDAY=MO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    const TODO: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:todo\r\n\
+        SUMMARY:Buy milk\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn calendar_and_tasks_sync() {
+        use rustsync_eas::codepage::{air_sync_base as asb, calendar as cal, tasks as tk};
+        let (mut env, tasks_id) = calendar_env().await;
+        env.dav.server().store("/u/calendar/series.ics", SERIES);
+        env.dav.server().store("/u/calendar/todo.ics", TODO);
+
+        // Events and to-dos share the calendar but not the folder.
+        let r = sync(&env, request(&env, "0", vec![])).await;
+        let r = sync(&env, request(&env, &get(&r, s::SYNC_KEY), vec![])).await;
+        let adds: Vec<&Element> = r.child(s::PAGE, s::COMMANDS).unwrap().elements().collect();
+        assert_eq!(adds.len(), 1);
+        let data = adds[0].child(s::PAGE, s::DATA).unwrap();
+        assert_eq!(
+            data.child(cal::PAGE, cal::SUBJECT)
+                .and_then(Element::text)
+                .as_deref(),
+            Some("Stand-up")
+        );
+        let series_id = get(adds[0], s::SERVER_ID);
+        let cal_id = std::mem::replace(&mut env.id, tasks_id);
+        let tr = sync(&env, request(&env, "0", vec![])).await;
+        let tr = sync(&env, request(&env, &get(&tr, s::SYNC_KEY), vec![])).await;
+        let tadds: Vec<&Element> = tr.child(s::PAGE, s::COMMANDS).unwrap().elements().collect();
+        assert_eq!(tadds.len(), 1);
+        assert_eq!(
+            tadds[0]
+                .child(s::PAGE, s::DATA)
+                .and_then(|d| d.child(tk::PAGE, tk::SUBJECT))
+                .and_then(Element::text)
+                .as_deref(),
+            Some("Buy milk")
+        );
+        env.id = cal_id;
+
+        // A new event (16.1): the reply carries the UID; the same
+        // ClientUid again is the same event.
+        let new = |client: &str| {
+            Element::new(s::PAGE, s::ADD)
+                .with(t(s::CLIENT_ID, client))
+                .with(
+                    Element::new(s::PAGE, s::DATA)
+                        .with(Element::new(cal::PAGE, cal::SUBJECT).with("Dentist"))
+                        .with(Element::new(cal::PAGE, cal::START_TIME).with("20261203T090000Z"))
+                        .with(Element::new(cal::PAGE, cal::END_TIME).with("20261203T100000Z"))
+                        .with(Element::new(cal::PAGE, cal::CLIENT_UID).with("dev-1")),
+                )
+        };
+        let key = get(&r, s::SYNC_KEY);
+        let r = sync(&env, request(&env, &key, vec![new("c1")])).await;
+        let added = r
+            .child(s::PAGE, s::RESPONSES)
+            .unwrap()
+            .child(s::PAGE, s::ADD)
+            .unwrap();
+        assert_eq!(get(added, s::STATUS), "1");
+        let uid = added
+            .child(s::PAGE, s::DATA)
+            .and_then(|d| d.child(cal::PAGE, cal::UID))
+            .and_then(Element::text);
+        assert_eq!(uid.as_deref(), Some("dev-1"));
+        assert!(
+            env.dav
+                .server()
+                .objects
+                .contains_key("/u/calendar/dev-1.ics")
+        );
+        let first = get(added, s::SERVER_ID);
+        let key = get(&r, s::SYNC_KEY);
+        let r = sync(&env, request(&env, &key, vec![new("c2")])).await;
+        let again = r
+            .child(s::PAGE, s::RESPONSES)
+            .unwrap()
+            .child(s::PAGE, s::ADD)
+            .unwrap();
+        assert_eq!(get(again, s::SERVER_ID), first, "not a second event");
+        assert_eq!(env.dav.server().objects.len(), 3);
+
+        // One occurrence changed, another deleted (16.x InstanceId).
+        let inst = |v: &str| Element::new(asb::PAGE, asb::INSTANCE_ID).with(v);
+        let change = Element::new(s::PAGE, s::CHANGE)
+            .with(t(s::SERVER_ID, &series_id))
+            .with(inst("20261109T080000Z"))
+            .with(
+                Element::new(s::PAGE, s::DATA)
+                    .with(Element::new(cal::PAGE, cal::SUBJECT).with("Retro")),
+            );
+        let delete = Element::new(s::PAGE, s::DELETE)
+            .with(t(s::SERVER_ID, &series_id))
+            .with(inst("20261116T080000Z"));
+        let key = get(&r, s::SYNC_KEY);
+        let r = sync(&env, request(&env, &key, vec![change, delete])).await;
+        assert!(r.child(s::PAGE, s::RESPONSES).is_none(), "{r:?}");
+        let stored = env.dav.server().objects["/u/calendar/series.ics"].1.clone();
+        assert!(
+            stored.contains("RECURRENCE-ID:20261109T080000Z"),
+            "{stored}"
+        );
+        assert!(stored.contains("SUMMARY:Retro"), "{stored}");
+        assert!(stored.contains("EXDATE:20261116T080000Z"), "{stored}");
+        // The whole series still exists for the device.
+        let r = sync(&env, request(&env, &get(&r, s::SYNC_KEY), vec![])).await;
+        assert!(
+            r.child(s::PAGE, s::COMMANDS).is_none(),
+            "own changes are not echoed"
+        );
+
+        // A bad InstanceId.
+        let bad = Element::new(s::PAGE, s::DELETE)
+            .with(t(s::SERVER_ID, &series_id))
+            .with(inst("yesterday"));
+        let r = sync(&env, request(&env, &get(&r, s::SYNC_KEY), vec![bad])).await;
+        let resp = r
+            .child(s::PAGE, s::RESPONSES)
+            .unwrap()
+            .child(s::PAGE, s::DELETE)
+            .unwrap();
+        assert_eq!(get(resp, s::STATUS), "4");
+        assert!(resp.child(asb::PAGE, asb::INSTANCE_ID).is_some());
+    }
+
+    #[test]
+    fn filter_types_become_ranges() {
+        assert!(super::dav_range(Kind::Contacts, 4).is_none());
+        assert!(super::dav_range(Kind::Calendar, 0).is_none());
+        assert!(super::dav_range(Kind::Tasks, 5).is_none());
+        let r = super::dav_range(Kind::Calendar, 4).unwrap();
+        assert_eq!(r.start.len(), 16);
     }
 }

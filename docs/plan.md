@@ -26,7 +26,13 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    ETag listings, multiget, conditional PUT/DELETE); vCard 2.1/3.0/4.0 parsing with
    limits; address books as Contacts folders; Sync both ways, with device changes
    merged into the stored vCard so other clients' data survives; GetItemEstimate;
-   Ping and long-poll Sync poll address books (`[dav] poll_interval`). Next: calendar
-   and tasks, then MeetingResponse.
+   Ping and long-poll Sync poll address books (`[dav] poll_interval`) (PR #13).
+   Calendar and tasks: VEVENT/VTODO ↔ Calendar/Tasks with time zones (TZID, VTIMEZONE,
+   Windows names ↔ the TimeZone blob, matched against the IANA database), recurrence
+   (RRULE ↔ Recurrence, last-week rules kept), exceptions (EXDATE, RECURRENCE-ID),
+   attendees, reminders and FilterType ranges; the 16.x rules Z-Push lacks (date-only
+   all-day items, airsyncbase Location, InstanceId changes and deletes, server UIDs,
+   ClientUid de-duplication, ghosted Changes); a default calendar for users who have
+   none. Next: MeetingResponse.
 6. **Extras**: Search, Settings, Find (16.1).
 7. **Deployment**: ISPConfig vhost snippet, systemd unit, fail2ban filter, install guide.
