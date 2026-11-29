@@ -11,5 +11,6 @@ pub mod hierarchy;
 pub mod http;
 pub mod imap;
 pub mod mail;
+pub mod push;
 pub mod smtp;
 pub mod state;

@@ -1,16 +1,21 @@
 //! IMAP access for mail data: mailboxes, message state, messages, flags.
 //!
-//! Each request opens its own logged-in session. Connection reuse comes with
-//! the push phase, where sessions are long-lived.
+//! Each request opens its own logged-in session. Push (Ping, long-poll Sync)
+//! holds one more connection per waiting device: a [`MailWatch`], which
+//! listens with NOTIFY (RFC 5465, which Dovecot has) on all of the user's
+//! mailboxes at once, and falls back to polling STATUS where NOTIFY is
+//! missing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_imap::types::{Flag, NameAttribute};
+use async_imap::extensions::idle::IdleResponse;
+use async_imap::imap_proto::{MailboxDatum, Response};
+use async_imap::types::{Flag, NameAttribute, UnsolicitedResponse};
 use chrono::NaiveDate;
 use futures_util::TryStreamExt as _;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -150,6 +155,72 @@ pub trait MailStore: Send + Sync {
     /// Logs in as the user.
     fn open<'a>(&'a self, user: &'a str, password: &'a str)
     -> MailFuture<'a, Box<dyn MailSession>>;
+
+    /// Logs in as the user for waiting on changes (push).
+    fn watch<'a>(&'a self, user: &'a str, password: &'a str) -> MailFuture<'a, Box<dyn MailWatch>>;
+}
+
+/// What [`MailWatch::wait`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// These watched mailboxes may have changed (a hint: the caller checks).
+    Changed(BTreeSet<String>),
+    /// A mailbox was created, deleted or renamed.
+    Hierarchy,
+    /// Nothing happened before the timeout.
+    Timeout,
+}
+
+/// A connection that waits for changes, and can look at mailboxes in between.
+pub trait MailWatch: Send {
+    /// The session, for checking what changed. Using it between waits is fine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImapError`] if the connection was lost.
+    fn session(&mut self) -> Result<&mut dyn MailSession, ImapError>;
+
+    /// Waits up to `timeout` for a change in one of the `watched` mailboxes
+    /// (raw names), each given with the stat the caller last verified. The
+    /// stat is read before the check, so a change during the check shows.
+    fn wait<'a>(
+        &'a mut self,
+        watched: &'a HashMap<String, MailboxStat>,
+        timeout: Duration,
+    ) -> MailFuture<'a, WatchEvent>;
+
+    /// Ends the session (best effort).
+    fn logout(self: Box<Self>) -> MailFuture<'static, ()>;
+}
+
+/// A cheap fingerprint of a mailbox (STATUS, or the SELECT response).
+///
+/// If a mailbox's stat equals the one recorded when the device last synced
+/// it, nothing changed. `highest_modseq` (CONDSTORE) is what catches flag
+/// changes; without it a stat never proves "unchanged".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MailboxStat {
+    /// `UIDVALIDITY`.
+    #[serde(rename = "v")]
+    pub uid_validity: u32,
+    /// `UIDNEXT`.
+    #[serde(rename = "n")]
+    pub uid_next: u32,
+    /// `MESSAGES` (or `EXISTS`).
+    #[serde(rename = "m")]
+    pub messages: u32,
+    /// `HIGHESTMODSEQ`, if the server has CONDSTORE.
+    #[serde(rename = "h")]
+    pub highest_modseq: Option<u64>,
+}
+
+impl MailboxStat {
+    /// Whether `self` (recorded at sync time) proves that `now` holds no
+    /// change.
+    #[must_use]
+    pub fn unchanged(&self, now: &Self) -> bool {
+        self.highest_modseq.is_some() && self == now
+    }
 }
 
 /// Message flags ActiveSync cares about, as a bit set.
@@ -199,6 +270,9 @@ pub struct FolderState {
     pub all: BTreeSet<u32>,
     /// Flags of the messages inside the sync window.
     pub window: BTreeMap<u32, Flags>,
+    /// The mailbox stat from before the UIDs were read: if the mailbox
+    /// still has this stat later, it still has this content.
+    pub stat: Option<MailboxStat>,
 }
 
 /// One message as fetched from the server.
@@ -272,6 +346,9 @@ pub trait MailSession: Send {
     /// Deletes every message in a mailbox (subfolders are kept).
     fn empty<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, ()>;
 
+    /// Reads a mailbox's stat (STATUS).
+    fn status<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, MailboxStat>;
+
     /// Stores a message (APPEND) with the given [`Flags`] bits.
     fn append<'a>(
         &'a mut self,
@@ -295,7 +372,29 @@ impl MailStore for ImapConnector {
             Ok(Box::new(ImapSession {
                 session,
                 selected: None,
+                touched: BTreeSet::new(),
             }) as Box<dyn MailSession>)
+        })
+    }
+
+    fn watch<'a>(&'a self, user: &'a str, password: &'a str) -> MailFuture<'a, Box<dyn MailWatch>> {
+        Box::pin(async move {
+            let mut session = self.login(user, password).await?;
+            let caps = bounded(async { Ok(session.capabilities().await?) }).await?;
+            let notify = caps.has_str("NOTIFY");
+            if notify {
+                // Before the caller's first check, so nothing falls between.
+                bounded(async { Ok(session.run_command_and_check_ok(NOTIFY_SET).await?) }).await?;
+            }
+            Ok(Box::new(ImapWatch {
+                notify,
+                unselect: caps.has_str("UNSELECT"),
+                inner: Some(ImapSession {
+                    session,
+                    selected: None,
+                    touched: BTreeSet::new(),
+                }),
+            }) as Box<dyn MailWatch>)
         })
     }
 }
@@ -312,22 +411,34 @@ async fn bounded<T>(f: impl Future<Output = Result<T, ImapError>>) -> Result<T, 
 /// [`MailSession`] over a real IMAP connection.
 struct ImapSession {
     session: Session,
-    /// The selected mailbox and its UIDVALIDITY.
-    selected: Option<(String, u32)>,
+    /// The selected mailbox and its stat at SELECT time.
+    selected: Option<(String, MailboxStat)>,
+    /// Mailboxes selected since the watch last waited: NOTIFY reports a
+    /// selected mailbox's changes as EXISTS/EXPUNGE/FETCH, which do not
+    /// name it.
+    touched: BTreeSet<String>,
 }
 
 impl ImapSession {
-    async fn select(&mut self, mailbox: &str) -> Result<u32, ImapError> {
-        if let Some((name, validity)) = &self.selected
+    /// Selects `mailbox` (if it is not selected already) and returns its
+    /// stat as of the SELECT.
+    async fn select(&mut self, mailbox: &str) -> Result<MailboxStat, ImapError> {
+        if let Some((name, stat)) = &self.selected
             && name == mailbox
         {
-            return Ok(*validity);
+            return Ok(*stat);
         }
         self.selected = None;
+        self.touched.insert(mailbox.to_owned());
         let mb = self.session.select(mailbox).await?;
-        let validity = mb.uid_validity.unwrap_or(0);
-        self.selected = Some((mailbox.to_owned(), validity));
-        Ok(validity)
+        let stat = MailboxStat {
+            uid_validity: mb.uid_validity.unwrap_or(0),
+            uid_next: mb.uid_next.unwrap_or(0),
+            messages: mb.exists,
+            highest_modseq: mb.highest_modseq,
+        };
+        self.selected = Some((mailbox.to_owned(), stat));
+        Ok(stat)
     }
 }
 
@@ -350,7 +461,8 @@ impl MailSession for ImapSession {
         since: Option<NaiveDate>,
     ) -> MailFuture<'a, FolderState> {
         Box::pin(bounded(async move {
-            let uid_validity = self.select(mailbox).await?;
+            let stat = self.select(mailbox).await?;
+            let uid_validity = stat.uid_validity;
             let all: BTreeSet<u32> = self.session.uid_search("ALL").await?.into_iter().collect();
             let in_window: Vec<u32> = match since {
                 None => all.iter().copied().collect(),
@@ -383,6 +495,9 @@ impl MailSession for ImapSession {
                 uid_validity,
                 all,
                 window,
+                // The cached SELECT may predate our own changes in this
+                // session; an older stat only costs an extra check later.
+                stat: Some(stat),
             })
         }))
     }
@@ -525,6 +640,21 @@ impl MailSession for ImapSession {
         }))
     }
 
+    fn status<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, MailboxStat> {
+        Box::pin(bounded(async move {
+            let mb = self
+                .session
+                .status(mailbox, "(MESSAGES UIDNEXT UIDVALIDITY HIGHESTMODSEQ)")
+                .await?;
+            Ok(MailboxStat {
+                uid_validity: mb.uid_validity.unwrap_or(0),
+                uid_next: mb.uid_next.unwrap_or(0),
+                messages: mb.exists,
+                highest_modseq: mb.highest_modseq,
+            })
+        }))
+    }
+
     fn append<'a>(
         &'a mut self,
         mailbox: &'a str,
@@ -553,6 +683,209 @@ impl MailSession for ImapSession {
             let _ = timeout(Duration::from_secs(5), self.session.logout()).await;
             Ok(())
         })
+    }
+}
+
+/// How often IDLE is renewed (RFC 9051: at most every 29 minutes).
+const IDLE_RENEW: Duration = Duration::from_secs(25 * 60);
+/// How often STATUS is polled when the server has no NOTIFY.
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// NOTIFY events. MailboxName reports created, deleted and renamed folders.
+const NOTIFY_SET: &str = "NOTIFY SET (personal (MessageNew MessageExpunge FlagChange MailboxName))";
+
+/// [`MailWatch`] over a real IMAP connection.
+///
+/// With NOTIFY the connection sits in IDLE with no mailbox selected, and
+/// Dovecot sends a STATUS line for every mailbox that changes. Without it,
+/// the watched mailboxes are polled with STATUS every 30 seconds, which is
+/// what Z-Push 2.7.7's IMAP backend does (`ChangesSink`), minus its
+/// reconnect on every poll.
+struct ImapWatch {
+    /// The server has NOTIFY (and NOTIFY SET was sent).
+    notify: bool,
+    /// The server has UNSELECT.
+    unselect: bool,
+    /// `None` once the connection broke.
+    inner: Option<ImapSession>,
+}
+
+impl ImapWatch {
+    fn lost() -> ImapError {
+        ImapError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "watch connection lost",
+        ))
+    }
+
+    /// Collects the events that arrived while commands ran.
+    fn drain(
+        inner: &mut ImapSession,
+        watched: &HashMap<String, MailboxStat>,
+    ) -> Option<WatchEvent> {
+        let rx = &inner.session.unsolicited_responses;
+        // A full queue has dropped events: assume everything changed.
+        let overflow = rx.is_full();
+        let mut changed = BTreeSet::new();
+        let mut hierarchy = false;
+        let mut selected_changed = false;
+        while let Ok(r) = rx.try_recv() {
+            match r {
+                UnsolicitedResponse::Status { mailbox, .. } => {
+                    if watched.contains_key(&mailbox) {
+                        changed.insert(mailbox);
+                    }
+                }
+                UnsolicitedResponse::Exists(_) | UnsolicitedResponse::Expunge(_) => {
+                    selected_changed = true;
+                }
+                UnsolicitedResponse::Other(data) => match data.parsed() {
+                    Response::MailboxData(MailboxDatum::List { .. }) => hierarchy = true,
+                    Response::Fetch(..) | Response::Vanished { .. } => selected_changed = true,
+                    _ => {}
+                },
+                UnsolicitedResponse::Recent(_) => {}
+            }
+        }
+        let touched = std::mem::take(&mut inner.touched);
+        if hierarchy {
+            return Some(WatchEvent::Hierarchy);
+        }
+        if overflow {
+            changed.extend(watched.keys().cloned());
+        } else if selected_changed {
+            changed.extend(touched.into_iter().filter(|m| watched.contains_key(m)));
+        }
+        (!changed.is_empty()).then_some(WatchEvent::Changed(changed))
+    }
+
+    async fn wait_notify(
+        &mut self,
+        watched: &HashMap<String, MailboxStat>,
+        timeout: Duration,
+    ) -> Result<WatchEvent, ImapError> {
+        let mut inner = self.inner.take().ok_or_else(Self::lost)?;
+        if inner.selected.is_some() {
+            // UNSELECT leaves the mailbox without expunging. (CLOSE would
+            // expunge \Deleted messages, so it is no substitute.) Without
+            // UNSELECT the mailbox stays selected and its changes come as
+            // EXISTS/FETCH, which drain() attributes to it.
+            if self.unselect {
+                bounded(async { Ok(inner.session.run_command_and_check_ok("UNSELECT").await?) })
+                    .await?;
+                inner.selected = None;
+            }
+        }
+        if let Some(event) = Self::drain(&mut inner, watched) {
+            self.inner = Some(inner);
+            return Ok(event);
+        }
+        let still_selected = inner.selected.clone();
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut idle = inner.session.idle();
+        bounded(async { Ok(idle.init().await?) }).await?;
+        let event = loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break WatchEvent::Timeout;
+            }
+            // Any line (Dovecot sends "* OK Still here" every 2 minutes)
+            // restarts this timer. IDLE is renewed at most every IDLE_RENEW
+            // because Timeout ends this call and the caller waits again.
+            let (fut, _stop) = idle.wait_with_timeout(left.min(IDLE_RENEW));
+            match fut.await? {
+                IdleResponse::Timeout | IdleResponse::ManualInterrupt => {
+                    break WatchEvent::Timeout;
+                }
+                IdleResponse::NewData(data) => match data.parsed() {
+                    Response::MailboxData(MailboxDatum::Status { mailbox, .. }) => {
+                        if watched.contains_key(mailbox.as_ref()) {
+                            break WatchEvent::Changed(BTreeSet::from([mailbox.to_string()]));
+                        }
+                    }
+                    Response::MailboxData(MailboxDatum::List { .. }) => {
+                        break WatchEvent::Hierarchy;
+                    }
+                    Response::MailboxData(MailboxDatum::Exists(_))
+                    | Response::Expunge(_)
+                    | Response::Fetch(..) => {
+                        if let Some((name, _)) = &still_selected
+                            && watched.contains_key(name)
+                        {
+                            break WatchEvent::Changed(BTreeSet::from([name.clone()]));
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        };
+        let session = bounded(async { Ok(idle.done().await?) }).await?;
+        self.inner = Some(ImapSession {
+            session,
+            selected: still_selected,
+            touched: BTreeSet::new(),
+        });
+        Ok(event)
+    }
+
+    async fn wait_poll(
+        &mut self,
+        watched: &HashMap<String, MailboxStat>,
+        timeout: Duration,
+    ) -> Result<WatchEvent, ImapError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let inner = self.inner.as_mut().ok_or_else(Self::lost)?;
+            let mut changed = BTreeSet::new();
+            for (mb, known) in watched {
+                if inner.status(mb).await? != *known {
+                    changed.insert(mb.clone());
+                }
+            }
+            if !changed.is_empty() {
+                return Ok(WatchEvent::Changed(changed));
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(WatchEvent::Timeout);
+            }
+            tokio::time::sleep(left.min(POLL_INTERVAL)).await;
+        }
+    }
+}
+
+impl MailWatch for ImapWatch {
+    fn session(&mut self) -> Result<&mut dyn MailSession, ImapError> {
+        match self.inner.as_mut() {
+            Some(s) => Ok(s),
+            None => Err(Self::lost()),
+        }
+    }
+
+    fn wait<'a>(
+        &'a mut self,
+        watched: &'a HashMap<String, MailboxStat>,
+        timeout: Duration,
+    ) -> MailFuture<'a, WatchEvent> {
+        Box::pin(async move {
+            let result = if self.notify {
+                self.wait_notify(watched, timeout).await
+            } else {
+                self.wait_poll(watched, timeout).await
+            };
+            if result.is_err() {
+                // The protocol state is unknown now.
+                self.inner = None;
+            }
+            result
+        })
+    }
+
+    fn logout(self: Box<Self>) -> MailFuture<'static, ()> {
+        match self.inner {
+            Some(s) => Box::new(s).logout(),
+            None => Box::pin(async { Ok(()) }),
+        }
     }
 }
 
@@ -717,13 +1050,17 @@ pub mod fake {
         clippy::missing_panics_doc
     )]
 
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::{Arc, Mutex};
 
     use chrono::NaiveDate;
 
+    use std::hash::{Hash, Hasher};
+    use std::time::Duration;
+
     use super::{
-        Flags, FolderState, ImapError, MailFuture, MailSession, MailStore, Mailbox, RawMessage,
+        Flags, FolderState, ImapError, MailFuture, MailSession, MailStore, MailWatch, Mailbox,
+        MailboxStat, RawMessage, WatchEvent,
     };
 
     /// One stored message.
@@ -760,6 +1097,28 @@ pub mod fake {
     }
 
     impl Server {
+        /// The stat of a mailbox; the "modseq" is a hash of the content.
+        pub fn stat(&self, mailbox: &str) -> MailboxStat {
+            let Some(f) = self.folders.get(mailbox) else {
+                return MailboxStat {
+                    uid_validity: 1,
+                    uid_next: 1,
+                    messages: 0,
+                    highest_modseq: Some(0),
+                };
+            };
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for (uid, m) in &f.messages {
+                (uid, m.flags.0).hash(&mut h);
+            }
+            MailboxStat {
+                uid_validity: f.validity,
+                uid_next: f.next_uid,
+                messages: u32::try_from(f.messages.len()).unwrap(),
+                highest_modseq: Some(h.finish()),
+            }
+        }
+
         /// Appends a message and returns its UID.
         pub fn append(&mut self, mailbox: &str, date: i64, flags: u8, raw: &str) -> u32 {
             let f = self
@@ -812,7 +1171,73 @@ pub mod fake {
         }
     }
 
+    /// A [`MailWatch`] that polls the fake server every few milliseconds.
+    pub struct FakeWatch {
+        mail: FakeMail,
+        mailboxes: Vec<Mailbox>,
+    }
+
+    impl MailWatch for FakeWatch {
+        fn session(&mut self) -> Result<&mut dyn MailSession, ImapError> {
+            if self.mail.server().down {
+                return Err(ImapError::Timeout);
+            }
+            Ok(&mut self.mail)
+        }
+
+        fn wait<'a>(
+            &'a mut self,
+            watched: &'a HashMap<String, MailboxStat>,
+            timeout: Duration,
+        ) -> MailFuture<'a, WatchEvent> {
+            Box::pin(async move {
+                let deadline = tokio::time::Instant::now() + timeout;
+                loop {
+                    {
+                        let s = self.mail.server();
+                        if s.down {
+                            return Err(ImapError::Timeout);
+                        }
+                        if s.mailboxes != self.mailboxes {
+                            return Ok(WatchEvent::Hierarchy);
+                        }
+                        let changed: std::collections::BTreeSet<String> = watched
+                            .iter()
+                            .filter(|(mb, known)| s.stat(mb) != **known)
+                            .map(|(mb, _)| mb.clone())
+                            .collect();
+                        if !changed.is_empty() {
+                            return Ok(WatchEvent::Changed(changed));
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Ok(WatchEvent::Timeout);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        }
+
+        fn logout(self: Box<Self>) -> MailFuture<'static, ()> {
+            ready(Ok(()))
+        }
+    }
+
     impl MailStore for FakeMail {
+        fn watch<'a>(&'a self, _: &'a str, _: &'a str) -> MailFuture<'a, Box<dyn MailWatch>> {
+            let s = self.server();
+            let result = if s.down {
+                Err(ImapError::Timeout)
+            } else {
+                Ok(Box::new(FakeWatch {
+                    mail: self.clone(),
+                    mailboxes: s.mailboxes.clone(),
+                }) as Box<dyn MailWatch>)
+            };
+            drop(s);
+            ready(result)
+        }
+
         fn open<'a>(&'a self, _: &'a str, _: &'a str) -> MailFuture<'a, Box<dyn MailSession>> {
             let down = self.server().down;
             let session = Box::new(self.clone()) as Box<dyn MailSession>;
@@ -861,10 +1286,12 @@ pub mod fake {
                 .filter(|(_, m)| cutoff.is_none_or(|c| m.date >= c))
                 .map(|(u, m)| (*u, m.flags))
                 .collect();
+            let stat = Some(s.stat(mailbox));
             ready(Ok(FolderState {
                 uid_validity: f.validity,
                 all,
                 window,
+                stat,
             }))
         }
 
@@ -952,6 +1379,15 @@ pub mod fake {
                 f.messages.clear();
             }
             ready(Ok(()))
+        }
+
+        fn status<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, MailboxStat> {
+            let s = self.server();
+            ready(if s.down {
+                Err(ImapError::Timeout)
+            } else {
+                Ok(s.stat(mailbox))
+            })
         }
 
         fn append<'a>(

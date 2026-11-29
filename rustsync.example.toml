@@ -30,3 +30,12 @@ path = "/var/lib/rustsync/state.db"
 # password. An old password keeps working for at most this long after a
 # change. 0 sends every request to Dovecot.
 cache_ttl = 300
+
+[push]
+# Heartbeat bounds in seconds for Ping and long-poll Sync. A phone holds one
+# request open for up to max_heartbeat, so the reverse proxy's read timeout
+# (Apache ProxyTimeout, nginx proxy_read_timeout) must be longer than this.
+min_heartbeat = 60
+max_heartbeat = 3540
+# Most folders a single Ping may watch.
+max_folders = 300

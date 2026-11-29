@@ -174,6 +174,7 @@ mod tests {
             state,
             mail,
             smtp: &crate::smtp::fake::NoSubmission,
+            push: &crate::push::Push::new(crate::config::PushConfig::default()),
         };
         let Reply::Wbxml(doc) = handle(
             &test_context(Command::GetItemEstimate),

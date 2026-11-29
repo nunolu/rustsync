@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use crate::hierarchy::Folder;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE device (
@@ -71,11 +71,21 @@ CREATE TABLE sent_mail (
 ) STRICT;
 ";
 
+const SCHEMA_V5: &str = "
+CREATE TABLE device_data (
+    user      TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    kind      TEXT NOT NULL,
+    data      TEXT NOT NULL,
+    PRIMARY KEY (user, device_id, kind)
+) STRICT;
+";
+
 /// How long a SendMail ClientId is remembered.
 const SENT_MAIL_RETENTION_SECS: i64 = 30 * 24 * 3600;
 
 /// Identifies one device of one user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DeviceKey {
     /// Authenticated user name (lower-cased).
     pub user: String,
@@ -172,6 +182,9 @@ impl StateStore {
         }
         if version < 4 {
             conn.execute_batch(SCHEMA_V4)?;
+        }
+        if version < 5 {
+            conn.execute_batch(SCHEMA_V5)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
@@ -426,6 +439,56 @@ impl StateStore {
                 params![user, id, sync_key, json],
             )?;
             tx.commit()
+        })
+        .await
+    }
+
+    /// Returns a per-device JSON record of the given kind (for example the
+    /// last Ping parameters).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure or a corrupt record.
+    pub async fn device_data<T: DeserializeOwned + Send + 'static>(
+        &self,
+        key: &DeviceKey,
+        kind: &'static str,
+    ) -> Result<Option<T>, StateError> {
+        let (user, id) = (key.user.clone(), key.device_id.clone());
+        let json = self
+            .with(move |c| {
+                c.query_row(
+                    "SELECT data FROM device_data WHERE user = ?1 AND device_id = ?2 AND kind = ?3",
+                    params![user, id, kind],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .await?;
+        json.map(|j| serde_json::from_str(&j).map_err(StateError::Corrupt))
+            .transpose()
+    }
+
+    /// Stores a per-device JSON record, replacing the previous one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn set_device_data<T: Serialize>(
+        &self,
+        key: &DeviceKey,
+        kind: &'static str,
+        data: &T,
+    ) -> Result<(), StateError> {
+        let json = serde_json::to_string(data).map_err(StateError::Corrupt)?;
+        let (user, id) = (key.user.clone(), key.device_id.clone());
+        self.with(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO device_data (user, device_id, kind, data)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![user, id, kind, json],
+            )
+            .map(drop)
         })
         .await
     }
@@ -778,5 +841,19 @@ mod tests {
         drop(StateStore::open(&path).unwrap());
         drop(StateStore::open(&path).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stores_device_data() {
+        let s = StateStore::in_memory().unwrap();
+        let k = key();
+        assert_eq!(s.device_data::<Vec<u32>>(&k, "ping").await.unwrap(), None);
+        s.set_device_data(&k, "ping", &vec![1u32, 2]).await.unwrap();
+        s.set_device_data(&k, "ping", &vec![3u32]).await.unwrap();
+        s.set_device_data(&k, "other", &vec![9u32]).await.unwrap();
+        assert_eq!(
+            s.device_data::<Vec<u32>>(&k, "ping").await.unwrap(),
+            Some(vec![3])
+        );
     }
 }

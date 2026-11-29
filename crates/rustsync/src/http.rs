@@ -16,6 +16,7 @@ use rustsync_eas::{Command, ProtocolVersion, RequestParams};
 use crate::auth::{AuthResult, Authenticator};
 use crate::handlers::{self, Backends, Context, Credentials, HandlerError, Reply};
 use crate::imap::MailStore;
+use crate::push::Push;
 use crate::smtp::Submission;
 use crate::state::{DeviceKey, StateStore};
 
@@ -37,6 +38,8 @@ pub struct AppState {
     pub mail: Arc<dyn MailStore>,
     /// Mail submission.
     pub smtp: Arc<dyn Submission>,
+    /// Waiting devices.
+    pub push: Arc<Push>,
 }
 
 /// Content type of ActiveSync request and response bodies.
@@ -149,6 +152,7 @@ async fn activesync(
         state: &state.state,
         mail: state.mail.as_ref(),
         smtp: state.smtp.as_ref(),
+        push: &state.push,
     };
     reply_response(
         command,
@@ -370,6 +374,7 @@ mod tests {
             state: StateStore::in_memory().unwrap(),
             mail: Arc::new(FakeMail::with_mailboxes(&[("INBOX", None)])),
             smtp: Arc::new(crate::smtp::fake::NoSubmission),
+            push: Arc::new(crate::push::Push::new(crate::config::PushConfig::default())),
         })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
     }
@@ -539,7 +544,7 @@ mod tests {
             "FolderSync with SyncKey 0 announces versions"
         );
         let resp = call(post(
-            "Cmd=Ping&DeviceId=abc&DeviceType=iPhone",
+            "Cmd=Search&DeviceId=abc&DeviceType=iPhone",
             Some(&key),
             Vec::new(),
         ))

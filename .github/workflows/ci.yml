@@ -28,6 +28,19 @@ jobs:
         env:
           RUSTDOCFLAGS: -Dwarnings
 
+  integration:
+    name: integration (Dovecot)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y dovecot-imapd
+      - run: sudo tools/test-dovecot.sh /tmp/rustsync-dovecot
+      - run: cargo test -p rustsync --test dovecot --locked
+        env:
+          RUSTSYNC_TEST_IMAP: 127.0.0.1:1143
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Backends, Context, HandlerError, Reply};
 use crate::hierarchy;
-use crate::imap::{Flags, FolderState, ImapError, MailSession, Mailbox};
+use crate::imap::{Flags, FolderState, ImapError, MailSession, Mailbox, MailboxStat};
 use crate::mail::{self, BodyPreference, Rendering};
 
 /// Sync `Status` values (MS-ASCMD 2.2.3.177.16).
@@ -77,6 +77,11 @@ pub struct CollectionState {
     /// Current options.
     #[serde(rename = "o")]
     pub options: SyncOptions,
+    /// The mailbox stat when the device was last brought fully up to date
+    /// (`None` while changes are left): Ping skips the full check of a
+    /// mailbox that still has this stat.
+    #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<MailboxStat>,
 }
 
 /// A command the device sends inside a collection.
@@ -292,6 +297,7 @@ impl Run<'_> {
                 return Ok(Synced::Invalid);
             }
             st.uid_validity = fs.uid_validity;
+            st.stat = None;
 
             let Pending {
                 deletes,
@@ -337,6 +343,9 @@ impl Run<'_> {
                 );
             }
             self.budget = self.budget.saturating_sub(window - left + fetched.len());
+            if !more {
+                st.stat = fs.stat;
+            }
         }
         Ok(Synced::Done {
             responses,
@@ -453,6 +462,11 @@ impl Pending {
     /// Number of changes.
     pub fn len(&self) -> usize {
         self.deletes.len() + self.changes.len() + self.adds.len()
+    }
+
+    /// Whether there are no changes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -723,6 +737,7 @@ mod tests {
             state: &env.state,
             mail: &env.mail,
             smtp: &crate::smtp::fake::NoSubmission,
+            push: &crate::push::Push::new(crate::config::PushConfig::default()),
         };
         let Reply::Wbxml(doc) = handle(&test_context(Command::Sync), backends, body.as_ref())
             .await

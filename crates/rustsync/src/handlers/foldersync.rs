@@ -181,6 +181,7 @@ mod tests {
             state,
             mail,
             smtp: &crate::smtp::fake::NoSubmission,
+            push: &crate::push::Push::new(crate::config::PushConfig::default()),
         };
         let reply = handle(&test_context(Command::FolderSync), backends, body.as_ref())
             .await

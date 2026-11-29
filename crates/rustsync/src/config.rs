@@ -24,6 +24,50 @@ pub struct Config {
     /// Authentication settings.
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Push (Ping and long-poll Sync) settings.
+    #[serde(default)]
+    pub push: PushConfig,
+}
+
+/// Push (Ping and long-poll Sync) settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushConfig {
+    /// Shortest heartbeat accepted, in seconds. Shorter requests get Ping
+    /// Status 5 (or Sync Status 14) with this value.
+    #[serde(default = "default_min_heartbeat")]
+    pub min_heartbeat: u32,
+    /// Longest heartbeat accepted, in seconds. Keep it below the reverse
+    /// proxy's read timeout. Longer requests get this value back.
+    #[serde(default = "default_max_heartbeat")]
+    pub max_heartbeat: u32,
+    /// Most folders one Ping may watch (Ping Status 6 above).
+    #[serde(default = "default_max_folders")]
+    pub max_folders: usize,
+}
+
+impl Default for PushConfig {
+    fn default() -> Self {
+        Self {
+            min_heartbeat: default_min_heartbeat(),
+            max_heartbeat: default_max_heartbeat(),
+            max_folders: default_max_folders(),
+        }
+    }
+}
+
+/// Exchange's default minimum heartbeat (MS-ASCMD 2.2.3.79.1).
+fn default_min_heartbeat() -> u32 {
+    60
+}
+
+/// Exchange's default maximum heartbeat: 59 minutes.
+fn default_max_heartbeat() -> u32 {
+    3540
+}
+
+fn default_max_folders() -> usize {
+    300
 }
 
 /// Authentication settings.
@@ -206,6 +250,7 @@ mod tests {
         assert_eq!(c.imap.security, ImapSecurity::None);
         assert_eq!(c.imap.port(), 143);
         assert_eq!(c.auth.cache_ttl, 300);
+        assert_eq!((c.push.min_heartbeat, c.push.max_heartbeat), (60, 3540));
         let smtp = c.smtp();
         assert_eq!(
             (smtp.host.as_str(), smtp.port(), smtp.security),

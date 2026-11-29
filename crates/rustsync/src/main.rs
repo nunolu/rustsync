@@ -12,6 +12,7 @@ use rustsync::auth::{CachedAuthenticator, ImapAuthenticator};
 use rustsync::config::Config;
 use rustsync::http::{AppState, router};
 use rustsync::imap::ImapConnector;
+use rustsync::push::Push;
 use rustsync::smtp::SmtpClient;
 use rustsync::state::StateStore;
 
@@ -82,7 +83,9 @@ async fn serve(config: Config) -> std::io::Result<()> {
         state: store,
         mail: Arc::new(ImapConnector::new(config.imap.clone())),
         smtp: Arc::new(SmtpClient::new(config.smtp())),
+        push: Arc::new(Push::new(config.push.clone())),
     };
+    let push = Arc::clone(&state.push);
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(
@@ -91,9 +94,36 @@ async fn serve(config: Config) -> std::io::Result<()> {
         config.listen
     );
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
             tracing::info!("shutting down");
+            // Waiting Pings answer at once instead of holding shutdown for
+            // up to an hour; devices simply Ping again.
+            push.shutdown();
         })
         .await
+}
+
+/// Resolves on Ctrl-C or SIGTERM (systemd stop).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM: {e}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

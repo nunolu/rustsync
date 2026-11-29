@@ -4,6 +4,7 @@ pub mod foldersync;
 pub mod getitemestimate;
 pub mod itemoperations;
 pub mod moveitems;
+pub mod ping;
 pub mod provision;
 pub mod sendmail;
 pub mod sync;
@@ -14,6 +15,7 @@ use rustsync_eas::{Command, ProtocolVersion};
 use rustsync_wbxml::Element;
 
 use crate::imap::MailStore;
+use crate::push::Push;
 use crate::smtp::Submission;
 use crate::state::{DeviceKey, StateError, StateStore};
 
@@ -43,6 +45,8 @@ pub struct Backends<'a> {
     pub mail: &'a dyn MailStore,
     /// Mail submission.
     pub smtp: &'a dyn Submission,
+    /// Waiting devices (Ping, long-poll Sync).
+    pub push: &'a Push,
 }
 
 /// Everything a handler needs to know about the request.
@@ -120,6 +124,7 @@ pub async fn dispatch(
         Command::ItemOperations => itemoperations::handle(ctx, backends, body).await,
         Command::MoveItems => moveitems::handle(ctx, backends, body).await,
         Command::GetItemEstimate => getitemestimate::handle(ctx, backends, body).await,
+        Command::Ping => ping::handle(ctx, backends, body).await,
         _ => Ok(Reply::NotImplemented),
     }
 }
