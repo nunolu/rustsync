@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+mail-parser = { version = "0.11.9", default-features = false, features = ["full_encoding"] }
 rustsync-eas = { path = "../crates/eas" }
 rustsync-wbxml = { path = "../crates/wbxml" }
 rustsync = { path = "../crates/rustsync" }

@@ -5,6 +5,7 @@ pub mod getitemestimate;
 pub mod itemoperations;
 pub mod moveitems;
 pub mod provision;
+pub mod sendmail;
 pub mod sync;
 
 use std::fmt;
@@ -13,6 +14,7 @@ use rustsync_eas::{Command, ProtocolVersion};
 use rustsync_wbxml::Element;
 
 use crate::imap::MailStore;
+use crate::smtp::Submission;
 use crate::state::{DeviceKey, StateError, StateStore};
 
 /// The user's verified login, passed on to the IMAP backend.
@@ -39,6 +41,8 @@ pub struct Backends<'a> {
     pub state: &'a StateStore,
     /// Mail access.
     pub mail: &'a dyn MailStore,
+    /// Mail submission.
+    pub smtp: &'a dyn Submission,
 }
 
 /// Everything a handler needs to know about the request.
@@ -64,6 +68,8 @@ pub enum Reply {
     /// A WBXML document plus the `MS-ASProtocolVersions` and
     /// `MS-ASProtocolCommands` headers (FolderSync with SyncKey 0).
     WbxmlWithProtocolHeaders(Element),
+    /// An empty body (HTTP 200): SendMail and friends on success.
+    Empty,
     /// The command is not implemented yet (HTTP 501).
     NotImplemented,
 }
@@ -108,6 +114,9 @@ pub async fn dispatch(
             .map(Reply::Wbxml),
         Command::FolderSync => foldersync::handle(ctx, backends, body).await,
         Command::Sync => sync::handle(ctx, backends, body).await,
+        Command::SendMail | Command::SmartReply | Command::SmartForward => {
+            sendmail::handle(ctx, backends, body).await
+        }
         Command::ItemOperations => itemoperations::handle(ctx, backends, body).await,
         Command::MoveItems => moveitems::handle(ctx, backends, body).await,
         Command::GetItemEstimate => getitemestimate::handle(ctx, backends, body).await,

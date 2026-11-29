@@ -974,6 +974,7 @@ name = "rustsync-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "mail-parser",
  "rustsync",
  "rustsync-eas",
  "rustsync-wbxml",

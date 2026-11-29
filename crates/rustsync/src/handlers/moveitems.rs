@@ -195,7 +195,11 @@ mod tests {
         for m in moves {
             root = root.with(m);
         }
-        let backends = Backends { state, mail };
+        let backends = Backends {
+            state,
+            mail,
+            smtp: &crate::smtp::fake::NoSubmission,
+        };
         let Reply::Wbxml(doc) = handle(&test_context(Command::MoveItems), backends, Some(&root))
             .await
             .unwrap()

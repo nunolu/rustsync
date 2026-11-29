@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use crate::hierarchy::Folder;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE device (
@@ -60,6 +60,19 @@ CREATE TABLE collection (
     PRIMARY KEY (user, device_id, collection_id, sync_key)
 ) STRICT;
 ";
+
+const SCHEMA_V4: &str = "
+CREATE TABLE sent_mail (
+    user      TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    sent_at   INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (user, device_id, client_id)
+) STRICT;
+";
+
+/// How long a SendMail ClientId is remembered.
+const SENT_MAIL_RETENTION_SECS: i64 = 30 * 24 * 3600;
 
 /// Identifies one device of one user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +169,9 @@ impl StateStore {
         }
         if version < 3 {
             conn.execute_batch(SCHEMA_V3)?;
+        }
+        if version < 4 {
+            conn.execute_batch(SCHEMA_V4)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
@@ -299,6 +315,55 @@ impl StateStore {
             }
             tx.commit()?;
             Ok(ids)
+        })
+        .await
+    }
+
+    /// Whether a message with this ClientId was already sent from the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn was_sent(&self, key: &DeviceKey, client_id: &str) -> Result<bool, StateError> {
+        let (user, id, client) = (
+            key.user.clone(),
+            key.device_id.clone(),
+            client_id.to_owned(),
+        );
+        self.with(move |c| {
+            c.query_row(
+                "SELECT 1 FROM sent_mail
+                 WHERE user = ?1 AND device_id = ?2 AND client_id = ?3",
+                params![user, id, client],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
+        })
+        .await
+    }
+
+    /// Remembers a sent ClientId and forgets those older than 30 days.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn mark_sent(&self, key: &DeviceKey, client_id: &str) -> Result<(), StateError> {
+        let (user, id, client) = (
+            key.user.clone(),
+            key.device_id.clone(),
+            client_id.to_owned(),
+        );
+        self.with(move |c| {
+            c.execute(
+                "DELETE FROM sent_mail WHERE sent_at < unixepoch() - ?1",
+                params![SENT_MAIL_RETENTION_SECS],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO sent_mail (user, device_id, client_id) VALUES (?1, ?2, ?3)",
+                params![user, id, client],
+            )?;
+            Ok(())
         })
         .await
     }

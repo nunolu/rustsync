@@ -6,10 +6,12 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
 2. **Protocol core** *(in progress)*: HTTP endpoint, OPTIONS, Autodiscover, Basic auth via IMAP LOGIN,
    EAS code pages, Provision, FolderSync, state store. Done: everything except Autodiscover
    (HTTP and auth in PR #3, Provision and state in PR #4, FolderSync in the next PR).
-3. **Email** *(in progress)*: Sync for mail, body preferences, ItemOperations, MoveItems, flags,
+3. **Email** *(done)*: Sync for mail, body preferences, ItemOperations, MoveItems, flags,
    SendMail, SmartReply, SmartForward. Done: Sync for mail with body preferences, flags
    and deletes; attachments, ItemOperations (attachment and item fetch, empty folder),
-   MoveItems, GetItemEstimate. Next: SendMail, SmartReply and SmartForward.
+   MoveItems, GetItemEstimate; SendMail, SmartReply and SmartForward through Postfix
+   submission (587, STARTTLS, the user's own SMTP AUTH), with Save in Sent and ClientId
+   de-duplication. Email is feature-complete for day one; next is phase 4.
 4. **Push**: Ping on IMAP IDLE, heartbeat, loop detection. Benchmark against Z-Push.
 5. **Contacts and calendar**: CardDAV and CalDAV sync, recurrence, time zones,
    MeetingResponse.

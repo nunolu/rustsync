@@ -170,7 +170,11 @@ mod tests {
             list = list.with(c);
         }
         let root = Element::new(gie::PAGE, gie::GET_ITEM_ESTIMATE).with(list);
-        let backends = Backends { state, mail };
+        let backends = Backends {
+            state,
+            mail,
+            smtp: &crate::smtp::fake::NoSubmission,
+        };
         let Reply::Wbxml(doc) = handle(
             &test_context(Command::GetItemEstimate),
             backends,

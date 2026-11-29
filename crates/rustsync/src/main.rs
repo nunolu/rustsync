@@ -11,6 +11,7 @@ use rustsync::auth::ImapAuthenticator;
 use rustsync::config::Config;
 use rustsync::http::{AppState, router};
 use rustsync::imap::ImapConnector;
+use rustsync::smtp::SmtpClient;
 use rustsync::state::StateStore;
 
 const USAGE: &str = "usage: rustsync [--config <path>] | --version";
@@ -74,6 +75,7 @@ async fn serve(config: Config) -> std::io::Result<()> {
         auth: Arc::new(ImapAuthenticator::new(config.imap.clone())),
         state: store,
         mail: Arc::new(ImapConnector::new(config.imap.clone())),
+        smtp: Arc::new(SmtpClient::new(config.smtp())),
     };
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;

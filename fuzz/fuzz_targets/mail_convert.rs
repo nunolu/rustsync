@@ -1,9 +1,13 @@
 //! Fuzzes MIME parsing and ActiveSync email conversion: any message bytes
-//! must give an `ApplicationData` element that encodes as WBXML.
+//! must give an `ApplicationData` element that encodes as WBXML. The same
+//! bytes are also composed as an outgoing message (SendMail, and a
+//! SmartReply/SmartForward of itself), which must not panic and must
+//! give a message that parses again.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use rustsync::compose::{Kind, compose};
 use rustsync::imap::{Flags, RawMessage};
 use rustsync::mail::{BodyPreference, Rendering, application_data, body_type};
 
@@ -31,5 +35,13 @@ fuzz_target!(|data: &[u8]| {
     // Every listed attachment must resolve.
     for part in 0..u32::from(sel % 8) {
         let _ = rustsync::mail::attachment_content(&msg.raw, part);
+    }
+    // Outgoing mail from the same bytes.
+    let kind = [Kind::New, Kind::Reply, Kind::Forward][usize::from(sel) % 3];
+    let source = (sel & 0x08 != 0).then_some(raw);
+    if let Ok(c) = compose(raw, "user@example.org", kind, source) {
+        assert!(!c.envelope.to.is_empty());
+        assert!(mail_parser::MessageParser::default().parse(&c.transmit).is_some());
+        let _ = rustsync::smtp::dot_stuffed(&c.transmit);
     }
 });

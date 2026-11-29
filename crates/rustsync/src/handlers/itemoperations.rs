@@ -291,7 +291,11 @@ a,b\r\n1,2\r\n--m--\r\n";
         for op in ops {
             root = root.with(op);
         }
-        let backends = Backends { state, mail };
+        let backends = Backends {
+            state,
+            mail,
+            smtp: &crate::smtp::fake::NoSubmission,
+        };
         let Reply::Wbxml(doc) = handle(
             &test_context(Command::ItemOperations),
             backends,

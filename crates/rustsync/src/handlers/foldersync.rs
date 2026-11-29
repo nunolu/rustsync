@@ -177,14 +177,18 @@ mod tests {
     }
 
     async fn run(state: &StateStore, mail: &FakeMail, body: Option<Element>) -> Outcome {
-        let backends = Backends { state, mail };
+        let backends = Backends {
+            state,
+            mail,
+            smtp: &crate::smtp::fake::NoSubmission,
+        };
         let reply = handle(&test_context(Command::FolderSync), backends, body.as_ref())
             .await
             .unwrap();
         let (doc, headers) = match reply {
             Reply::Wbxml(d) => (d, false),
             Reply::WbxmlWithProtocolHeaders(d) => (d, true),
-            Reply::NotImplemented => panic!("not implemented"),
+            Reply::NotImplemented | Reply::Empty => panic!("unexpected reply"),
         };
         // Must encode, and must survive a round trip.
         let bytes = rustsync_wbxml::encode(&doc).unwrap();

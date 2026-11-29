@@ -15,6 +15,9 @@ pub struct Config {
     pub listen: SocketAddr,
     /// IMAP server used for authentication and mail.
     pub imap: ImapConfig,
+    /// SMTP submission server for outgoing mail. Defaults to the IMAP host,
+    /// port 587 with STARTTLS (Postfix submission on ISPConfig).
+    pub smtp: Option<SmtpConfig>,
     /// Where device and sync state is stored.
     #[serde(default)]
     pub state: StateConfig,
@@ -78,6 +81,47 @@ impl ImapConfig {
     }
 }
 
+/// How to reach the SMTP submission server. Users log in with their own
+/// credentials (SMTP AUTH), so Postfix applies its usual sender checks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpConfig {
+    /// Host name, also used for TLS certificate verification.
+    pub host: String,
+    /// Port. Defaults to 465 for `tls`, 587 otherwise.
+    pub port: Option<u16>,
+    /// Transport security (same values as for IMAP). Defaults to `starttls`.
+    #[serde(default = "default_smtp_security")]
+    pub security: ImapSecurity,
+}
+
+fn default_smtp_security() -> ImapSecurity {
+    ImapSecurity::Starttls
+}
+
+impl SmtpConfig {
+    /// The port to connect to.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(match self.security {
+            ImapSecurity::Tls => 465,
+            ImapSecurity::Starttls | ImapSecurity::None => 587,
+        })
+    }
+}
+
+impl Config {
+    /// The SMTP settings, falling back to the IMAP host on port 587.
+    #[must_use]
+    pub fn smtp(&self) -> SmtpConfig {
+        self.smtp.clone().unwrap_or_else(|| SmtpConfig {
+            host: self.imap.host.clone(),
+            port: None,
+            security: default_smtp_security(),
+        })
+    }
+}
+
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8080))
 }
@@ -135,6 +179,21 @@ mod tests {
         assert_eq!(c.listen.to_string(), "127.0.0.1:8080");
         assert_eq!(c.imap.security, ImapSecurity::None);
         assert_eq!(c.imap.port(), 143);
+        let smtp = c.smtp();
+        assert_eq!(
+            (smtp.host.as_str(), smtp.port(), smtp.security),
+            ("localhost", 587, ImapSecurity::Starttls)
+        );
+        let c = Config::parse("[imap]\nhost = \"a\"\n[smtp]\nhost = \"b\"\nsecurity = \"tls\"\n")
+            .unwrap();
+        assert_eq!(c.smtp().port(), 465);
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let c = Config::parse(include_str!("../../../rustsync.example.toml")).unwrap();
+        assert_eq!(c.smtp().host, "mail.example.org");
+        assert_eq!(c.smtp().port(), 587);
     }
 
     #[test]

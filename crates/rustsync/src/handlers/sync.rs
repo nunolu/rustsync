@@ -722,6 +722,7 @@ mod tests {
         let backends = Backends {
             state: &env.state,
             mail: &env.mail,
+            smtp: &crate::smtp::fake::NoSubmission,
         };
         let Reply::Wbxml(doc) = handle(&test_context(Command::Sync), backends, body.as_ref())
             .await

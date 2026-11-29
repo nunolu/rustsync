@@ -4,10 +4,12 @@
 //! reach it; `main.rs` only reads the configuration and starts it.
 
 pub mod auth;
+pub mod compose;
 pub mod config;
 pub mod handlers;
 pub mod hierarchy;
 pub mod http;
 pub mod imap;
 pub mod mail;
+pub mod smtp;
 pub mod state;

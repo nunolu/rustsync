@@ -11,6 +11,16 @@ host = "127.0.0.1"
 security = "none"
 # port = 143
 
+[smtp]
+# Postfix submission. Users log in with their own address and password
+# (SASL through Dovecot), so Postfix's sender checks and limits apply as for
+# Roundcube. ISPConfig requires TLS for AUTH on port 587, so use the host name
+# on the server's certificate, not 127.0.0.1. Without this section rustsync
+# uses the IMAP host, port 587 and STARTTLS.
+host = "mail.example.org"
+security = "starttls"
+# port = 587
+
 [state]
 # SQLite database for device and sync state.
 path = "/var/lib/rustsync/state.db"

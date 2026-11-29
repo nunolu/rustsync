@@ -16,6 +16,7 @@ use rustsync_eas::{Command, ProtocolVersion, RequestParams};
 use crate::auth::{AuthResult, Authenticator};
 use crate::handlers::{self, Backends, Context, Credentials, HandlerError, Reply};
 use crate::imap::MailStore;
+use crate::smtp::Submission;
 use crate::state::{DeviceKey, StateStore};
 
 /// The path every ActiveSync client uses.
@@ -34,6 +35,8 @@ pub struct AppState {
     pub state: StateStore,
     /// Mail backend.
     pub mail: Arc<dyn MailStore>,
+    /// Mail submission.
+    pub smtp: Arc<dyn Submission>,
 }
 
 /// Content type of ActiveSync request and response bodies.
@@ -145,6 +148,7 @@ async fn activesync(
     let backends = Backends {
         state: &state.state,
         mail: state.mail.as_ref(),
+        smtp: state.smtp.as_ref(),
     };
     reply_response(
         command,
@@ -161,6 +165,7 @@ fn reply_response(command: Command, result: Result<Reply, HandlerError>) -> Resp
             add_protocol_headers(resp.headers_mut());
             resp
         }
+        Ok(Reply::Empty) => StatusCode::OK.into_response(),
         Ok(Reply::NotImplemented) => {
             tracing::debug!(%command, "command not implemented yet");
             StatusCode::NOT_IMPLEMENTED.into_response()
@@ -364,6 +369,7 @@ mod tests {
             auth: Arc::new(OnePassword),
             state: StateStore::in_memory().unwrap(),
             mail: Arc::new(FakeMail::with_mailboxes(&[("INBOX", None)])),
+            smtp: Arc::new(crate::smtp::fake::NoSubmission),
         })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
     }

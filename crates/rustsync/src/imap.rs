@@ -272,6 +272,14 @@ pub trait MailSession: Send {
     /// Deletes every message in a mailbox (subfolders are kept).
     fn empty<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, ()>;
 
+    /// Stores a message (APPEND) with the given [`Flags`] bits.
+    fn append<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        flags: Flags,
+        raw: &'a [u8],
+    ) -> MailFuture<'a, ()>;
+
     /// Ends the session (best effort).
     fn logout(self: Box<Self>) -> MailFuture<'static, ()>;
 }
@@ -420,6 +428,8 @@ impl MailSession for ImapSession {
             let flag = match bit {
                 Flags::SEEN => "\\Seen",
                 Flags::FLAGGED => "\\Flagged",
+                Flags::ANSWERED => "\\Answered",
+                Flags::FORWARDED => "$Forwarded",
                 _ => return Ok(()),
             };
             self.select(mailbox).await?;
@@ -511,6 +521,29 @@ impl MailSession for ImapSession {
                 .try_collect()
                 .await?;
             let _: Vec<_> = self.session.expunge().await?.try_collect().await?;
+            Ok(())
+        }))
+    }
+
+    fn append<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        flags: Flags,
+        raw: &'a [u8],
+    ) -> MailFuture<'a, ()> {
+        Box::pin(bounded(async move {
+            let names: Vec<&str> = [
+                (Flags::SEEN, "\\Seen"),
+                (Flags::FLAGGED, "\\Flagged"),
+                (Flags::ANSWERED, "\\Answered"),
+                (Flags::FORWARDED, "$Forwarded"),
+            ]
+            .iter()
+            .filter(|(bit, _)| flags.has(*bit))
+            .map(|(_, name)| *name)
+            .collect();
+            let list = format!("({})", names.join(" "));
+            self.session.append(mailbox, Some(&list), None, raw).await?;
             Ok(())
         }))
     }
@@ -918,6 +951,20 @@ pub mod fake {
             if let Some(f) = self.server().folders.get_mut(mailbox) {
                 f.messages.clear();
             }
+            ready(Ok(()))
+        }
+
+        fn append<'a>(
+            &'a mut self,
+            mailbox: &'a str,
+            flags: Flags,
+            raw: &'a [u8],
+        ) -> MailFuture<'a, ()> {
+            let mut s = self.server();
+            if s.down {
+                return ready(Err(ImapError::Timeout));
+            }
+            s.append(mailbox, 0, flags.0, &String::from_utf8_lossy(raw));
             ready(Ok(()))
         }
 

@@ -122,6 +122,16 @@ pub fn trash(mailboxes: &[Mailbox]) -> Option<&str> {
         .copied()
 }
 
+/// The mailbox sent messages are saved to, if there is one.
+#[must_use]
+pub fn sent(mailboxes: &[Mailbox]) -> Option<&str> {
+    let mut sorted: Vec<&Mailbox> = mailboxes.iter().filter(|m| m.selectable).collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    special_folders(sorted.into_iter())
+        .get(&folder_type::SENT)
+        .copied()
+}
+
 /// Builds the device's folder list from IMAP mailboxes.
 ///
 /// `ids` maps each mailbox name to its stable server id. Non-selectable
