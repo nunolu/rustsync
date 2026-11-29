@@ -258,3 +258,39 @@ async fn quiet_mailbox_expires() {
     assert_eq!(status, "1");
     assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(4));
 }
+
+#[tokio::test]
+async fn heartbeat_sync_returns_new_mail() {
+    let Some(env) = env(6).await else { return };
+    env.sync_up().await;
+    let key = {
+        let (k, _) = env
+            .state
+            .latest_collection::<serde_json::Value>(&env.ctx(Command::Sync).device, &env.inbox)
+            .await
+            .unwrap()
+            .unwrap();
+        k.to_string()
+    };
+    let env = std::sync::Arc::new(env);
+    let e = env.clone();
+    later(Duration::from_millis(500), async move { e.append(0).await });
+    let req = Element::new(s::PAGE, s::SYNC)
+        .with(
+            Element::new(s::PAGE, s::COLLECTIONS).with(
+                Element::new(s::PAGE, s::COLLECTION)
+                    .with(Element::new(s::PAGE, s::SYNC_KEY).with(key.as_str()))
+                    .with(Element::new(s::PAGE, s::COLLECTION_ID).with(env.inbox.as_str())),
+            ),
+        )
+        .with(Element::new(s::PAGE, s::HEARTBEAT_INTERVAL).with("30"));
+    let start = std::time::Instant::now();
+    let r = env.run(Command::Sync, &req).await;
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let commands = r
+        .child(s::PAGE, s::COLLECTIONS)
+        .and_then(|c| c.child(s::PAGE, s::COLLECTION))
+        .and_then(|c| c.child(s::PAGE, s::COMMANDS))
+        .expect("the new message");
+    assert_eq!(commands.elements().count(), 1);
+}

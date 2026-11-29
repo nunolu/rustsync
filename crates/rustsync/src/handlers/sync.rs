@@ -19,9 +19,18 @@
 //!   Trash (or expunges in Trash, or with DeletesAsMoves 0); Fetch returns
 //!   the full item. Adding mail from the device is not supported (Status 6).
 //! - Responses come before MoreAvailable and Commands, as Z-Push sends them.
-//! - An empty request asks for the previous request again; without a
-//!   cached request that is Status 13, as Z-Push answers it.
-//! - `Wait` and `HeartbeatInterval` (long polling) arrive with push.
+//! - An empty request asks for the previous request again, with the
+//!   newest sync keys; without a cached request that is Status 13, as
+//!   Z-Push answers it. `Partial` merges the request into the cached one.
+//! - `Wait` (minutes) or `HeartbeatInterval` (seconds) make the request a
+//!   long poll: when nothing is pending the server waits (see
+//!   [`crate::push`]) and answers with the changes, or with an empty
+//!   HTTP 200 when the time runs out. Out-of-bounds values get Status 14
+//!   with the bound in `Limit`. A request that carries device commands or
+//!   a SyncKey 0 is answered at once.
+//!
+//! Unlike Z-Push, the cached request also keeps its heartbeat, so an empty
+//! Sync long-polls again, as MS-ASCMD describes for Exchange.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +43,7 @@ use super::{Backends, Context, HandlerError, Reply};
 use crate::hierarchy;
 use crate::imap::{Flags, FolderState, ImapError, MailSession, Mailbox, MailboxStat};
 use crate::mail::{self, BodyPreference, Rendering};
+use crate::push::{self, Outcome, Watched};
 
 /// Sync `Status` values (MS-ASCMD 2.2.3.177.16).
 mod status {
@@ -45,7 +55,11 @@ mod status {
     pub const OBJECT_NOT_FOUND: &str = "8";
     pub const FOLDER_HIERARCHY_CHANGED: &str = "12";
     pub const REQUEST_INCOMPLETE: &str = "13";
+    pub const INVALID_WAIT_OR_HEARTBEAT: &str = "14";
 }
+
+/// Key of the cached request in the device data table.
+const CACHE_KIND: &str = "sync";
 
 /// WindowSize when the device sends none (MS-ASCMD 2.2.3.199).
 const DEFAULT_WINDOW: usize = 100;
@@ -103,6 +117,37 @@ enum DeviceCommand {
     },
 }
 
+/// The parts of a Sync request that an empty or partial Sync reuses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedRequest {
+    #[serde(rename = "c")]
+    collections: Vec<CachedCollection>,
+    #[serde(rename = "w", default, skip_serializing_if = "Option::is_none")]
+    global_window: Option<usize>,
+    #[serde(rename = "h", default, skip_serializing_if = "Option::is_none")]
+    heartbeat: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedCollection {
+    #[serde(rename = "i")]
+    id: String,
+    #[serde(rename = "w", default, skip_serializing_if = "Option::is_none")]
+    window_size: Option<usize>,
+    #[serde(rename = "d")]
+    deletes_as_moves: bool,
+}
+
+/// A parsed Sync request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncRequest {
+    collections: Vec<CollectionRequest>,
+    global_window: Option<usize>,
+    /// Long-poll time in seconds (`Wait` is converted from minutes).
+    heartbeat: Option<u32>,
+    partial: bool,
+}
+
 /// One `Collection` of the request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CollectionRequest {
@@ -125,32 +170,185 @@ pub async fn handle(
     backends: Backends<'_>,
     body: Option<&Element>,
 ) -> Result<Reply, HandlerError> {
-    let Some(root) = body else {
-        return Ok(Reply::Wbxml(
-            el(s::SYNC).with(text(s::STATUS, status::REQUEST_INCOMPLETE)),
-        ));
+    let state = backends.state;
+    let cached: Option<CachedRequest> = state.device_data(&ctx.device, CACHE_KIND).await?;
+    let request = match body {
+        None => match cached {
+            Some(c) if !c.collections.is_empty() => from_cache(ctx, backends, &c).await?,
+            _ => return Ok(top_status(status::REQUEST_INCOMPLETE)),
+        },
+        Some(root) => {
+            let Some(mut r) = parse_request(root) else {
+                return Ok(top_status(status::PROTOCOL_ERROR));
+            };
+            if r.partial {
+                let Some(c) = cached else {
+                    return Ok(top_status(status::REQUEST_INCOMPLETE));
+                };
+                merge_partial(ctx, backends, &mut r, &c).await?;
+            }
+            r
+        }
     };
-    let Some((collections, global_window)) = parse_request(root) else {
+
+    let config = &backends.push.config;
+    if let Some(h) = request.heartbeat
+        && !(config.min_heartbeat..=config.max_heartbeat).contains(&h)
+    {
+        let limit = if h > config.max_heartbeat {
+            config.max_heartbeat
+        } else {
+            config.min_heartbeat
+        };
         return Ok(Reply::Wbxml(
-            el(s::SYNC).with(text(s::STATUS, status::PROTOCOL_ERROR)),
+            el(s::SYNC)
+                .with(text(s::STATUS, status::INVALID_WAIT_OR_HEARTBEAT))
+                .with(text(s::LIMIT, &limit.to_string())),
         ));
-    };
+    }
+    if body.is_some() {
+        let cache = CachedRequest {
+            collections: request
+                .collections
+                .iter()
+                .map(|c| CachedCollection {
+                    id: c.collection_id.clone(),
+                    window_size: c.window_size,
+                    deletes_as_moves: c.deletes_as_moves,
+                })
+                .collect(),
+            global_window: request.global_window,
+            heartbeat: request.heartbeat,
+        };
+        state
+            .set_device_data(&ctx.device, CACHE_KIND, &cache)
+            .await?;
+    }
+
+    if let Some(h) = request.heartbeat
+        && request
+            .collections
+            .iter()
+            .all(|c| c.commands.is_empty() && c.sync_key != "0")
+    {
+        match long_poll(ctx, backends, &request.collections, h).await? {
+            Some(Outcome::Changed(_) | Outcome::Failed) | None => {}
+            Some(Outcome::Expired | Outcome::Interrupted) => return Ok(Reply::Empty),
+            Some(Outcome::Hierarchy) => {
+                return Ok(top_status(status::FOLDER_HIERARCHY_CHANGED));
+            }
+        }
+    }
 
     let mut run = Run {
         ctx,
         backends,
         session: None,
         mailboxes: None,
-        budget: global_window.unwrap_or(usize::MAX),
+        budget: request.global_window.unwrap_or(usize::MAX),
     };
     let mut out = el(s::COLLECTIONS);
-    for c in &collections {
+    for c in &request.collections {
         out = out.with(run.collection(c).await?);
     }
     if let Some(session) = run.session.take() {
         let _ = session.logout().await;
     }
     Ok(Reply::Wbxml(el(s::SYNC).with(out)))
+}
+
+/// Waits until one of the collections has changes. `None` when there is
+/// nothing to wait on (an unknown folder: the Sync itself answers that).
+async fn long_poll(
+    ctx: &Context,
+    backends: Backends<'_>,
+    collections: &[CollectionRequest],
+    heartbeat: u32,
+) -> Result<Option<Outcome>, HandlerError> {
+    let mut watched = Vec::new();
+    for c in collections {
+        let Some(mailbox) = backends
+            .state
+            .mailbox_name(&ctx.device.user, &c.collection_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        watched.push(Watched {
+            collection_id: c.collection_id.clone(),
+            mailbox,
+        });
+    }
+    let registration = backends.push.register(&ctx.device);
+    let lifetime = std::time::Duration::from_secs(heartbeat.into());
+    let outcome = push::wait_for_changes(ctx, backends, &watched, lifetime, &registration).await?;
+    tracing::debug!(user = %ctx.device.user, device_id = %ctx.device.device_id,
+        ?outcome, "Sync long poll done");
+    Ok(Some(outcome))
+}
+
+/// Rebuilds a request from the cache, with each collection's newest key.
+async fn from_cache(
+    ctx: &Context,
+    backends: Backends<'_>,
+    cache: &CachedRequest,
+) -> Result<SyncRequest, HandlerError> {
+    let mut collections = Vec::new();
+    for c in &cache.collections {
+        collections.push(cached_collection(ctx, backends, c).await?);
+    }
+    Ok(SyncRequest {
+        collections,
+        global_window: cache.global_window,
+        heartbeat: cache.heartbeat,
+        partial: false,
+    })
+}
+
+/// Adds the cached collections the partial request leaves out, and the
+/// cached heartbeat and window if the request has none.
+async fn merge_partial(
+    ctx: &Context,
+    backends: Backends<'_>,
+    r: &mut SyncRequest,
+    cache: &CachedRequest,
+) -> Result<(), HandlerError> {
+    for c in &cache.collections {
+        if !r.collections.iter().any(|x| x.collection_id == c.id) {
+            r.collections
+                .push(cached_collection(ctx, backends, c).await?);
+        }
+    }
+    r.heartbeat = r.heartbeat.or(cache.heartbeat);
+    r.global_window = r.global_window.or(cache.global_window);
+    Ok(())
+}
+
+async fn cached_collection(
+    ctx: &Context,
+    backends: Backends<'_>,
+    c: &CachedCollection,
+) -> Result<CollectionRequest, HandlerError> {
+    let key = backends
+        .state
+        .latest_collection::<CollectionState>(&ctx.device, &c.id)
+        .await?
+        // Without a state the key is unknown; Status 3 makes the device
+        // start the collection over.
+        .map_or_else(|| "invalid".to_owned(), |(k, _)| k.to_string());
+    Ok(CollectionRequest {
+        sync_key: key,
+        collection_id: c.id.clone(),
+        deletes_as_moves: c.deletes_as_moves,
+        get_changes: None,
+        window_size: c.window_size,
+        options: None,
+        commands: Vec::new(),
+    })
+}
+
+fn top_status(code: &str) -> Reply {
+    Reply::Wbxml(el(s::SYNC).with(text(s::STATUS, code)))
 }
 
 /// State shared by the collections of one request.
@@ -522,10 +720,20 @@ pub(crate) fn cutoff(filter_type: u8) -> Option<NaiveDate> {
 }
 
 /// Parses the request; `None` if it is not a Sync document.
-fn parse_request(root: &Element) -> Option<(Vec<CollectionRequest>, Option<usize>)> {
+fn parse_request(root: &Element) -> Option<SyncRequest> {
     if root.page != s::PAGE || root.tag != s::SYNC {
         return None;
     }
+    let number = |tag| match root.child(s::PAGE, tag) {
+        None => Some(None),
+        Some(e) => e.text()?.trim().parse::<u32>().ok().map(Some),
+    };
+    let heartbeat = match (number(s::HEARTBEAT_INTERVAL)?, number(s::WAIT)?) {
+        (Some(h), _) => Some(h),
+        (None, Some(minutes)) => Some(minutes.saturating_mul(60)),
+        (None, None) => None,
+    };
+    let partial = root.child(s::PAGE, s::PARTIAL).is_some_and(flag_value);
     let global_window = root
         .child(s::PAGE, s::WINDOW_SIZE)
         .and_then(Element::text)
@@ -538,9 +746,13 @@ fn parse_request(root: &Element) -> Option<(Vec<CollectionRequest>, Option<usize
             }
         });
     let mut out = Vec::new();
-    for c in root
-        .child(s::PAGE, s::COLLECTIONS)?
-        .elements()
+    let collections = root.child(s::PAGE, s::COLLECTIONS);
+    if collections.is_none() && !partial {
+        return None;
+    }
+    for c in collections
+        .into_iter()
+        .flat_map(Element::elements)
         .filter(|e| e.page == s::PAGE && e.tag == s::COLLECTION)
     {
         let field = |tag| c.child(s::PAGE, tag).and_then(Element::text);
@@ -557,7 +769,12 @@ fn parse_request(root: &Element) -> Option<(Vec<CollectionRequest>, Option<usize
                 .unwrap_or_default(),
         });
     }
-    Some((out, global_window))
+    Some(SyncRequest {
+        collections: out,
+        global_window,
+        heartbeat,
+        partial,
+    })
 }
 
 /// An element that is true when empty or "1".
@@ -666,6 +883,7 @@ mod tests {
     struct Env {
         state: StateStore,
         mail: FakeMail,
+        push: crate::push::Push,
         inbox: String,
     }
 
@@ -679,6 +897,10 @@ mod tests {
         Env {
             state,
             mail,
+            push: crate::push::Push::new(crate::config::PushConfig {
+                min_heartbeat: 1,
+                ..crate::config::PushConfig::default()
+            }),
             inbox: ids["INBOX"].to_string(),
         }
     }
@@ -732,17 +954,20 @@ mod tests {
         collection: Element,
     }
 
-    async fn sync(env: &Env, body: Option<Element>) -> Element {
+    async fn reply(env: &Env, body: Option<Element>) -> Reply {
         let backends = Backends {
             state: &env.state,
             mail: &env.mail,
             smtp: &crate::smtp::fake::NoSubmission,
-            push: &crate::push::Push::new(crate::config::PushConfig::default()),
+            push: &env.push,
         };
-        let Reply::Wbxml(doc) = handle(&test_context(Command::Sync), backends, body.as_ref())
+        handle(&test_context(Command::Sync), backends, body.as_ref())
             .await
             .unwrap()
-        else {
+    }
+
+    async fn sync(env: &Env, body: Option<Element>) -> Element {
+        let Reply::Wbxml(doc) = reply(env, body).await else {
             panic!("unexpected reply");
         };
         let bytes = rustsync_wbxml::encode(&doc).unwrap();
@@ -962,10 +1187,12 @@ mod tests {
             Some("12")
         );
 
-        let doc = sync(&env, None).await;
+        let fresh = super::tests::env().await;
+        let doc = sync(&fresh, None).await;
         assert_eq!(
             doc.child(s::PAGE, s::STATUS).unwrap().text().as_deref(),
-            Some("13")
+            Some("13"),
+            "empty Sync without a cached request"
         );
 
         // UIDVALIDITY changes force a resync.
@@ -982,5 +1209,135 @@ mod tests {
         run(&env, "0", vec![]).await;
         let r = run(&env, "1", vec![]).await;
         assert_eq!((r.status.as_str(), r.key.as_str()), ("5", "1"));
+    }
+
+    /// A Sync request with a heartbeat (seconds) on the INBOX.
+    fn heartbeat_request(env: &Env, key: &str, heartbeat: &str) -> Element {
+        let mut r = request(key, &env.inbox, vec![]);
+        r = r.with(t(s::HEARTBEAT_INTERVAL, heartbeat));
+        r
+    }
+
+    fn top_status(doc: &Element) -> Option<String> {
+        doc.child(s::PAGE, s::STATUS).and_then(Element::text)
+    }
+
+    #[tokio::test]
+    async fn empty_sync_repeats_the_cached_request_with_new_keys() {
+        let env = env().await;
+        env.mail.server().append("INBOX", now(), 0, &message("a"));
+        run(&env, "0", vec![]).await;
+        let r = run(&env, "1", vec![]).await;
+        assert_eq!((r.key.as_str(), r.commands.len()), ("2", 1));
+        env.mail.server().append("INBOX", now(), 0, &message("b"));
+        let doc = sync(&env, None).await;
+        let c = doc
+            .child(s::PAGE, s::COLLECTIONS)
+            .and_then(|c| c.child(s::PAGE, s::COLLECTION))
+            .unwrap();
+        assert_eq!(
+            c.child(s::PAGE, s::SYNC_KEY)
+                .and_then(Element::text)
+                .as_deref(),
+            Some("3")
+        );
+        assert_eq!(c.child(s::PAGE, s::COMMANDS).unwrap().elements().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_sync_waits_for_changes() {
+        let env = std::sync::Arc::new(env().await);
+        run(&env, "0", vec![]).await;
+        run(&env, "1", vec![]).await;
+        let mail = env.mail.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            mail.server().append("INBOX", now(), 0, &message("late"));
+        });
+        let start = std::time::Instant::now();
+        let doc = sync(&env, Some(heartbeat_request(&env, "1", "600"))).await;
+        assert!(start.elapsed() >= std::time::Duration::from_millis(40));
+        let c = doc
+            .child(s::PAGE, s::COLLECTIONS)
+            .and_then(|c| c.child(s::PAGE, s::COLLECTION))
+            .unwrap();
+        assert_eq!(c.child(s::PAGE, s::COMMANDS).unwrap().elements().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_sync_without_changes_is_empty() {
+        let env = env().await;
+        run(&env, "0", vec![]).await;
+        run(&env, "1", vec![]).await;
+        let r = reply(&env, Some(heartbeat_request(&env, "1", "1"))).await;
+        assert!(matches!(r, Reply::Empty), "{r:?}");
+        // The empty Sync that follows waits again with the cached heartbeat.
+        let r = reply(&env, None).await;
+        assert!(matches!(r, Reply::Empty), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_sync_with_pending_changes_answers_at_once() {
+        let env = env().await;
+        env.mail.server().append("INBOX", now(), 0, &message("a"));
+        run(&env, "0", vec![]).await;
+        let doc = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sync(&env, Some(heartbeat_request(&env, "1", "600"))),
+        )
+        .await
+        .unwrap();
+        assert!(top_status(&doc).is_none());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_out_of_bounds_is_status_14_with_limit() {
+        let env = env().await;
+        let doc = sync(&env, Some(heartbeat_request(&env, "1", "4000"))).await;
+        assert_eq!(top_status(&doc).as_deref(), Some("14"));
+        assert_eq!(
+            doc.child(s::PAGE, s::LIMIT)
+                .and_then(Element::text)
+                .as_deref(),
+            Some("3540")
+        );
+        // Wait is in minutes: 60 minutes is above the limit too.
+        let r = request("1", &env.inbox, vec![]).with(t(s::WAIT, "60"));
+        let doc = sync(&env, Some(r)).await;
+        assert_eq!(top_status(&doc).as_deref(), Some("14"));
+    }
+
+    #[tokio::test]
+    async fn partial_sync_adds_cached_collections() {
+        let env = env().await;
+        let trash = env
+            .state
+            .folder_ids("nuno@example.org", vec!["Trash".into()])
+            .await
+            .unwrap()["Trash"]
+            .to_string();
+        let two = Element::new(s::PAGE, s::SYNC).with(
+            Element::new(s::PAGE, s::COLLECTIONS)
+                .with(
+                    Element::new(s::PAGE, s::COLLECTION)
+                        .with(t(s::SYNC_KEY, "0"))
+                        .with(t(s::COLLECTION_ID, &env.inbox)),
+                )
+                .with(
+                    Element::new(s::PAGE, s::COLLECTION)
+                        .with(t(s::SYNC_KEY, "0"))
+                        .with(t(s::COLLECTION_ID, &trash)),
+                ),
+        );
+        sync(&env, Some(two)).await;
+        let partial = request("1", &env.inbox, vec![]).with(Element::new(s::PAGE, s::PARTIAL));
+        let doc = sync(&env, Some(partial)).await;
+        let ids: Vec<String> = doc
+            .child(s::PAGE, s::COLLECTIONS)
+            .unwrap()
+            .elements()
+            .filter_map(|c| c.child(s::PAGE, s::COLLECTION_ID).and_then(Element::text))
+            .collect();
+        assert_eq!(ids, [env.inbox.clone(), trash]);
     }
 }
