@@ -29,8 +29,10 @@ jobs:
           RUSTDOCFLAGS: -Dwarnings
 
   integration:
-    name: integration (Dovecot)
-    runs-on: ubuntu-latest
+    name: integration (Dovecot 2.3)
+    # Ubuntu 24.04 ships Dovecot 2.3.21, as Debian 12 (2.3.19) does. Newer
+    # runners have Dovecot 2.4, whose configuration syntax differs.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
