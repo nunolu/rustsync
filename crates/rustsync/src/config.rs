@@ -1,0 +1,120 @@
+//! Configuration, loaded from a TOML file.
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use serde::Deserialize;
+
+/// Top-level configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// HTTP listener. rustsync expects a reverse proxy (the ISPConfig vhost)
+    /// in front of it for TLS, so this is normally a localhost address.
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    /// IMAP server used for authentication and mail.
+    pub imap: ImapConfig,
+}
+
+/// How to reach the IMAP server.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapConfig {
+    /// Host name, also used for TLS certificate verification.
+    pub host: String,
+    /// Port. Defaults to 993 for `tls`, 143 otherwise.
+    pub port: Option<u16>,
+    /// Transport security.
+    #[serde(default)]
+    pub security: ImapSecurity,
+}
+
+/// IMAP transport security.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImapSecurity {
+    /// Implicit TLS (IMAPS, port 993).
+    #[default]
+    Tls,
+    /// Plain connection upgraded with STARTTLS (port 143).
+    Starttls,
+    /// No TLS. Only acceptable for a Dovecot on localhost.
+    None,
+}
+
+impl ImapConfig {
+    /// The port to connect to.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(match self.security {
+            ImapSecurity::Tls => 993,
+            ImapSecurity::Starttls | ImapSecurity::None => 143,
+        })
+    }
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+
+/// Errors while loading configuration.
+#[derive(Debug)]
+pub enum ConfigError {
+    /// The file could not be read.
+    Io(std::io::Error),
+    /// The file is not valid TOML or does not match the schema.
+    Parse(toml::de::Error),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "cannot read config: {e}"),
+            Self::Parse(e) => write!(f, "invalid config: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    /// Loads configuration from a TOML file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the file cannot be read or parsed.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+        Self::parse(&text)
+    }
+
+    /// Parses configuration from TOML text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Parse`] if the text is invalid.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        toml::from_str(text).map_err(ConfigError::Parse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{Config, ImapSecurity};
+
+    #[test]
+    fn parses_minimal_config() {
+        let c = Config::parse("[imap]\nhost = \"localhost\"\nsecurity = \"none\"\n").unwrap();
+        assert_eq!(c.listen.to_string(), "127.0.0.1:8080");
+        assert_eq!(c.imap.security, ImapSecurity::None);
+        assert_eq!(c.imap.port(), 143);
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(Config::parse("[imap]\nhost = \"x\"\nhots = 1\n").is_err());
+    }
+}

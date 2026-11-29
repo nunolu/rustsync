@@ -1,16 +1,89 @@
 //! rustsync: a native Exchange ActiveSync gateway.
-//!
-//! This binary is a placeholder during groundwork. The HTTP endpoint,
-//! authentication and command handlers arrive in the protocol-core phase.
 
+mod auth;
+mod config;
+mod http;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use tracing_subscriber::EnvFilter;
+
+use crate::auth::ImapAuthenticator;
+use crate::config::Config;
+use crate::http::{AppState, router};
+
+const USAGE: &str = "usage: rustsync [--config <path>] | --version";
+const DEFAULT_CONFIG: &str = "/etc/rustsync/rustsync.toml";
 
 fn main() -> ExitCode {
-    let version = env!("CARGO_PKG_VERSION");
-    if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
-        println!("rustsync {version}");
-        return ExitCode::SUCCESS;
+    let mut args = std::env::args().skip(1);
+    let mut config_path = PathBuf::from(DEFAULT_CONFIG);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("rustsync {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--config" | "-c" => {
+                let Some(p) = args.next() else {
+                    eprintln!("{USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                config_path = PathBuf::from(p);
+            }
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
-    eprintln!("rustsync {version}: not yet functional. See docs/plan.md for the roadmap.");
-    ExitCode::FAILURE
+
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let config = match Config::load(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}: {e}", config_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("cannot start runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(serve(config)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(config: Config) -> std::io::Result<()> {
+    let state = AppState {
+        auth: Arc::new(ImapAuthenticator::new(config.imap.clone())),
+    };
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    tracing::info!(
+        "rustsync {} listening on {}",
+        env!("CARGO_PKG_VERSION"),
+        config.listen
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("shutting down");
+        })
+        .await
 }

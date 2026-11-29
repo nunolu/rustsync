@@ -1,0 +1,12 @@
+# rustsync example configuration.
+
+# HTTP listener. Put the ISPConfig vhost (Apache or nginx) in front of it for TLS
+# and proxy /Microsoft-Server-ActiveSync here.
+listen = "127.0.0.1:8080"
+
+[imap]
+# Dovecot on the same host. Dovecot allows plaintext auth from localhost by
+# default, so "none" is acceptable here; use "tls" or "starttls" otherwise.
+host = "127.0.0.1"
+security = "none"
+# port = 143

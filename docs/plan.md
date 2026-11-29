@@ -2,8 +2,8 @@
 
 Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
 
-1. **Groundwork**: workspace, CI, licence, WBXML codec, fuzzing. *(this PR)*
-2. **Protocol core**: HTTP endpoint, OPTIONS, Autodiscover, Basic auth via IMAP LOGIN,
+1. **Groundwork**: workspace, CI, licence, WBXML codec, fuzzing. *(PR #2)*
+2. **Protocol core** *(in progress)*: HTTP endpoint, OPTIONS, Autodiscover, Basic auth via IMAP LOGIN,
    EAS code pages, Provision, FolderSync, state store.
 3. **Email**: Sync for mail, body preferences, ItemOperations, MoveItems, flags,
    SendMail, SmartReply, SmartForward.

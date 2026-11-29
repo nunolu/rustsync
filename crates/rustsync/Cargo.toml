@@ -9,8 +9,21 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+axum = "0.8"
+base64 = "0.23.1"
+rustls-native-certs = "0.8.5"
 rustsync-eas = { path = "../eas" }
 rustsync-wbxml = { path = "../wbxml" }
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }

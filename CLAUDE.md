@@ -23,13 +23,27 @@ never require changes to ISPConfig, Dovecot or Postfix.
 - ActiveSync versions 14.0, 14.1, 16.0, 16.1.
 - Backends: IMAP (Dovecot), SMTP submission (Postfix, port 587), CalDAV, CardDAV.
 - Auth: HTTP Basic, verified by IMAP LOGIN against Dovecot.
+- Clients that must work: iOS Mail and Outlook mobile (iOS/Android). Outlook mobile
+  syncs through Microsoft's cloud, so its support is unconfirmed until tested.
+  Spark does not speak ActiveSync and is out of scope.
+
+## Target environment
+
+- ISPConfig 3 with Postfix and Dovecot; ISPConfig's vhost terminates TLS and
+  proxies `/Microsoft-Server-ActiveSync` to rustsync on localhost.
+- CalDAV/CardDAV server: **Radicale**, with IMAP auth against Dovecot. Roundcube
+  uses RCMCardDAV and a CalDAV calendar plugin against the same Radicale.
+  Integration tests target Radicale.
 
 ## Layout
 
 - `crates/wbxml`: WBXML 1.3 codec, ActiveSync subset only, code-page agnostic.
+- `crates/eas`: protocol model: code pages (generated), versions, commands, query parsing.
 - `crates/rustsync`: the server binary.
 - `fuzz/`: cargo-fuzz targets (separate workspace, nightly toolchain).
 - `docs/`: plan, reference pin, architecture notes.
+- `tools/gen_codepages.py`: regenerates `crates/eas/src/codepage.rs` from Z-Push 2.7.7.
+  Never edit `codepage.rs` by hand.
 
 ## Commands
 
@@ -40,6 +54,7 @@ cargo test --workspace
 RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps
 cargo deny check                      # licences and advisories
 cd fuzz && cargo +nightly fuzz run wbxml_decode -- -max_total_time=60
+cd fuzz && cargo +nightly fuzz run query_parse -- -max_total_time=60
 ```
 
 CI runs all of these. A change is done only when they all pass.
