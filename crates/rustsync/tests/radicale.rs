@@ -165,13 +165,12 @@ async fn discovery_creates_one_address_book() {
         .delete(env.login(), &href, etag.as_deref())
         .await
         .unwrap();
-    assert!(
-        env.dav
-            .list(env.login(), &books[0].href, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let left = env
+        .dav
+        .list(env.login(), &books[0].href, None)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 0, "{left:?}");
 }
 
 #[tokio::test]
