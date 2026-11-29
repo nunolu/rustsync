@@ -526,7 +526,7 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 /// A plain or HTML `Body`.
-fn text_body(
+pub(crate) fn text_body(
     kind: u8,
     content: &str,
     pref: Option<&BodyPreference>,

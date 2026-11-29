@@ -27,6 +27,43 @@ pub struct Config {
     /// Push (Ping and long-poll Sync) settings.
     #[serde(default)]
     pub push: PushConfig,
+    /// CalDAV/CardDAV server for contacts and calendars. Without it,
+    /// devices see mail folders only.
+    pub dav: Option<DavConfig>,
+}
+
+/// CalDAV/CardDAV server (Radicale). Users log in with their own mail
+/// address and password, which Radicale checks against Dovecot.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DavConfig {
+    /// Base URL, e.g. `http://127.0.0.1:5232/`.
+    pub url: String,
+    /// Name of the address book created for users who have none.
+    #[serde(default = "default_contacts_name")]
+    pub contacts_name: String,
+    /// Seconds between checks of address books and calendars while a
+    /// device waits for changes (DAV has no push).
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval: u64,
+}
+
+impl Default for DavConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:5232/".into(),
+            contacts_name: default_contacts_name(),
+            poll_interval: default_poll_interval(),
+        }
+    }
+}
+
+fn default_contacts_name() -> String {
+    "Contacts".into()
+}
+
+fn default_poll_interval() -> u64 {
+    60
 }
 
 /// Push (Ping and long-poll Sync) settings.
@@ -44,6 +81,10 @@ pub struct PushConfig {
     /// Most folders one Ping may watch (Ping Status 6 above).
     #[serde(default = "default_max_folders")]
     pub max_folders: usize,
+    /// Seconds between checks of DAV collections while a device waits.
+    /// Set from `[dav] poll_interval`.
+    #[serde(skip, default = "default_poll_interval")]
+    pub dav_poll_interval: u64,
 }
 
 impl Default for PushConfig {
@@ -52,6 +93,7 @@ impl Default for PushConfig {
             min_heartbeat: default_min_heartbeat(),
             max_heartbeat: default_max_heartbeat(),
             max_folders: default_max_folders(),
+            dav_poll_interval: default_poll_interval(),
         }
     }
 }
@@ -266,6 +308,12 @@ mod tests {
         let c = Config::parse(include_str!("../../../rustsync.example.toml")).unwrap();
         assert_eq!(c.smtp().host, "mail.example.org");
         assert_eq!(c.smtp().port(), 587);
+        let dav = c.dav.unwrap();
+        assert_eq!(dav.url, "http://127.0.0.1:5232/");
+        assert_eq!(
+            (dav.contacts_name.as_str(), dav.poll_interval),
+            ("Contacts", 60)
+        );
     }
 
     #[test]

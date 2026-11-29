@@ -14,6 +14,7 @@ use std::fmt;
 use rustsync_eas::{Command, ProtocolVersion};
 use rustsync_wbxml::Element;
 
+use crate::dav::{DavStore, Login};
 use crate::imap::MailStore;
 use crate::push::Push;
 use crate::smtp::Submission;
@@ -47,6 +48,19 @@ pub struct Backends<'a> {
     pub smtp: &'a dyn Submission,
     /// Waiting devices (Ping, long-poll Sync).
     pub push: &'a Push,
+    /// Contacts and calendars, if a DAV server is configured.
+    pub dav: Option<&'a dyn DavStore>,
+}
+
+impl Context {
+    /// The login for the DAV server.
+    #[must_use]
+    pub fn dav_login(&self) -> Login<'_> {
+        Login {
+            user: &self.credentials.user,
+            password: &self.credentials.password,
+        }
+    }
 }
 
 /// Everything a handler needs to know about the request.

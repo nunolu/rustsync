@@ -21,6 +21,17 @@ host = "mail.example.org"
 security = "starttls"
 # port = 587
 
+[dav]
+# Radicale for contacts and calendars, with Radicale's IMAP authentication
+# against the same Dovecot, so users log in with their mail address and
+# password. Leave this section out to sync mail only.
+url = "http://127.0.0.1:5232/"
+# Name of the address book created for a user who has none yet.
+contacts_name = "Contacts"
+# DAV has no push: while a device waits, its address books and calendars
+# are checked this often (seconds).
+poll_interval = 60
+
 [state]
 # SQLite database for device and sync state.
 path = "/var/lib/rustsync/state.db"

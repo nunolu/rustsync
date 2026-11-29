@@ -6,6 +6,8 @@
 pub mod auth;
 pub mod compose;
 pub mod config;
+pub mod contact;
+pub mod dav;
 pub mod handlers;
 pub mod hierarchy;
 pub mod http;
@@ -15,3 +17,4 @@ pub mod mail;
 pub mod push;
 pub mod smtp;
 pub mod state;
+pub mod vobject;

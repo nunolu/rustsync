@@ -43,6 +43,19 @@ jobs:
         env:
           RUSTSYNC_TEST_IMAP: 127.0.0.1:1143
 
+  radicale:
+    name: integration (Radicale)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: pip install radicale==3.9.2
+      - run: tools/test-radicale.sh /tmp/rustsync-radicale
+      - run: cargo test -p rustsync --test radicale --locked
+        env:
+          RUSTSYNC_TEST_DAV: http://127.0.0.1:5232/
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
@@ -74,4 +87,8 @@ jobs:
       - run: cargo fuzz run query_parse -- -max_total_time=60
         working-directory: fuzz
       - run: cargo fuzz run mail_convert -- -max_total_time=60
+        working-directory: fuzz
+      - run: cargo fuzz run vcard_convert -- -max_total_time=60
+        working-directory: fuzz
+      - run: cargo fuzz run dav_xml -- -max_total_time=60
         working-directory: fuzz

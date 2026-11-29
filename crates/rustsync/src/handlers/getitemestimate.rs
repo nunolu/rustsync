@@ -12,8 +12,10 @@
 use rustsync_eas::codepage::{air_sync as s, get_item_estimate as gie};
 use rustsync_wbxml::Element;
 
-use super::sync::{CollectionState, cutoff, parse_options, pending};
+use super::sync::{CollectionState, DavState, cutoff, dav_pending, parse_options, pending};
 use super::{Backends, Context, HandlerError, Reply};
+use crate::dav::Collection;
+use crate::hierarchy::Target;
 use crate::imap::{ImapError, MailSession};
 
 /// GetItemEstimate `Status` values (MS-ASCMD 2.2.3.177.7).
@@ -74,8 +76,12 @@ async fn estimate(
     id: &str,
 ) -> Result<(&'static str, Option<usize>), HandlerError> {
     let device = &ctx.device;
-    let Some(mailbox) = backends.state.mailbox_name(&device.user, id).await? else {
-        return Ok((status::INVALID_COLLECTION, None));
+    let mailbox = match backends.state.folder_target(&device.user, id).await? {
+        Some(Target::Mailbox(m)) => m,
+        Some(Target::Dav(coll)) if backends.dav.is_some() => {
+            return dav_estimate(ctx, backends, c, id, &coll).await;
+        }
+        _ => return Ok((status::INVALID_COLLECTION, None)),
     };
     let key = c.child(s::PAGE, s::SYNC_KEY).and_then(Element::text);
     let key = match key.as_deref().map(str::trim) {
@@ -117,6 +123,50 @@ async fn estimate(
             // Z-Push answers backend failures with Status 2, which makes
             // the device run FolderSync and try again.
             tracing::error!(user = %device.user, %mailbox, "estimate: {e}");
+            Ok((status::INVALID_COLLECTION, None))
+        }
+    }
+}
+
+/// The estimate for a DAV collection: its pending changes.
+async fn dav_estimate(
+    ctx: &Context,
+    backends: Backends<'_>,
+    c: &Element,
+    id: &str,
+    coll: &Collection,
+) -> Result<(&'static str, Option<usize>), HandlerError> {
+    let key = c.child(s::PAGE, s::SYNC_KEY).and_then(Element::text);
+    let key = match key.as_deref().map(str::trim) {
+        Some("0") | None => return Ok((status::NOT_PRIMED, None)),
+        Some(k) => k.parse::<u64>().ok().filter(|k| *k > 0),
+    };
+    let loaded = match key {
+        Some(k) => {
+            backends
+                .state
+                .collection::<DavState>(&ctx.device, id, k)
+                .await?
+        }
+        None => None,
+    };
+    let (Some(st), Some(dav)) = (loaded, backends.dav) else {
+        return Ok((status::INVALID_SYNC_KEY, None));
+    };
+    let login = ctx.dav_login();
+    let result = async {
+        let ctag = dav.ctag(login, &coll.href).await?;
+        if ctag.is_some() && ctag == st.ctag {
+            return Ok(0);
+        }
+        let listing = dav.list(login, &coll.href, None).await?;
+        Ok::<_, crate::dav::DavError>(dav_pending(&st, &listing).len())
+    }
+    .await;
+    match result {
+        Ok(n) => Ok((status::SUCCESS, Some(n))),
+        Err(e) => {
+            tracing::error!(user = %ctx.device.user, href = %coll.href, "estimate: {e}");
             Ok((status::INVALID_COLLECTION, None))
         }
     }
@@ -175,6 +225,7 @@ mod tests {
             mail,
             smtp: &crate::smtp::fake::NoSubmission,
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
+            dav: None,
         };
         let Reply::Wbxml(doc) = handle(
             &test_context(Command::GetItemEstimate),

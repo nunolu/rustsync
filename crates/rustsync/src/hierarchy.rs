@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dav::{Collection, Kind};
 use crate::imap::{Mailbox, SpecialUse, decode_mutf7};
 
 /// ActiveSync folder types (MS-ASCMD 2.2.3.186.3).
@@ -24,6 +25,98 @@ pub mod folder_type {
     pub const SENT: u8 = 5;
     /// User-created mail folder.
     pub const USER_MAIL: u8 = 12;
+    /// Default Tasks.
+    pub const TASKS: u8 = 7;
+    /// Default Calendar.
+    pub const CALENDAR: u8 = 8;
+    /// Default Contacts.
+    pub const CONTACTS: u8 = 9;
+    /// User-created calendar.
+    pub const USER_CALENDAR: u8 = 13;
+    /// User-created contacts folder.
+    pub const USER_CONTACTS: u8 = 14;
+    /// User-created tasks folder.
+    pub const USER_TASKS: u8 = 15;
+}
+
+/// Marks a folder key as a DAV collection. IMAP mailbox names never hold
+/// control characters, so the keys cannot clash.
+const DAV_PREFIX: &str = "\u{1}dav:";
+
+/// What a folder id stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// An IMAP mailbox (raw name).
+    Mailbox(String),
+    /// A DAV collection.
+    Dav(Collection),
+}
+
+/// The folder key of a DAV collection, as stored with its folder id.
+#[must_use]
+pub fn dav_key(kind: Kind, href: &str) -> String {
+    format!("{DAV_PREFIX}{}:{href}", kind.tag())
+}
+
+/// What a stored folder key stands for.
+#[must_use]
+pub fn target(key: &str) -> Target {
+    let Some(rest) = key.strip_prefix(DAV_PREFIX) else {
+        return Target::Mailbox(key.to_owned());
+    };
+    let (tag, href) = rest.split_once(':').unwrap_or((rest, ""));
+    match Kind::from_tag(tag) {
+        Some(kind) => Target::Dav(Collection {
+            href: href.to_owned(),
+            name: String::new(),
+            kind,
+        }),
+        None => Target::Mailbox(key.to_owned()),
+    }
+}
+
+/// Whether a folder key is a DAV collection.
+#[must_use]
+pub fn is_dav_key(key: &str) -> bool {
+    key.starts_with(DAV_PREFIX)
+}
+
+/// Builds the device's folders for DAV collections. The first collection
+/// of each kind (by path) is the default folder of that kind.
+///
+/// `ids` maps each [`dav_key`] to its stable server id.
+#[must_use]
+pub fn build_dav<S: std::hash::BuildHasher>(
+    collections: &[Collection],
+    ids: &HashMap<String, u64, S>,
+) -> Vec<Folder> {
+    let mut sorted: Vec<&Collection> = collections.iter().collect();
+    sorted.sort_by(|a, b| (a.kind, &a.href).cmp(&(b.kind, &b.href)));
+    let mut seen = Vec::new();
+    sorted
+        .into_iter()
+        .filter_map(|c| {
+            let key = dav_key(c.kind, &c.href);
+            let id = ids.get(&key)?;
+            let first = !seen.contains(&c.kind);
+            seen.push(c.kind);
+            let kind = match (c.kind, first) {
+                (Kind::Contacts, true) => folder_type::CONTACTS,
+                (Kind::Contacts, false) => folder_type::USER_CONTACTS,
+                (Kind::Calendar, true) => folder_type::CALENDAR,
+                (Kind::Calendar, false) => folder_type::USER_CALENDAR,
+                (Kind::Tasks, true) => folder_type::TASKS,
+                (Kind::Tasks, false) => folder_type::USER_TASKS,
+            };
+            Some(Folder {
+                server_id: id.to_string(),
+                parent_id: ROOT.to_owned(),
+                display_name: c.name.clone(),
+                kind,
+                imap_name: key,
+            })
+        })
+        .collect()
 }
 
 /// The parent id of top-level folders.
@@ -40,7 +133,8 @@ pub struct Folder {
     pub display_name: String,
     /// ActiveSync folder type.
     pub kind: u8,
-    /// IMAP mailbox name (modified UTF-7). Not sent to the device.
+    /// IMAP mailbox name (modified UTF-7), or the [`dav_key`] of a DAV
+    /// collection. Not sent to the device.
     pub imap_name: String,
 }
 
@@ -327,6 +421,51 @@ mod tests {
                 .unwrap()
                 .parent_id,
             ROOT
+        );
+    }
+
+    #[test]
+    fn dav_folders_and_keys() {
+        use crate::dav::{Collection, Kind};
+        let cols = [
+            Collection {
+                href: "/u/work/".into(),
+                name: "Work".into(),
+                kind: Kind::Contacts,
+            },
+            Collection {
+                href: "/u/contacts/".into(),
+                name: "Contacts".into(),
+                kind: Kind::Contacts,
+            },
+        ];
+        let keys: Vec<String> = cols
+            .iter()
+            .map(|c| super::dav_key(c.kind, &c.href))
+            .collect();
+        let ids: HashMap<String, u64> = keys.iter().cloned().zip([20, 21]).collect();
+        let folders = super::build_dav(&cols, &ids);
+        assert_eq!(folders.len(), 2);
+        assert_eq!(
+            (folders[0].display_name.as_str(), folders[0].kind),
+            ("Contacts", t::CONTACTS)
+        );
+        assert_eq!(
+            (folders[1].server_id.as_str(), folders[1].kind),
+            ("20", t::USER_CONTACTS)
+        );
+        assert!(super::is_dav_key(&folders[0].imap_name));
+        assert_eq!(
+            super::target(&folders[0].imap_name),
+            super::Target::Dav(Collection {
+                href: "/u/contacts/".into(),
+                name: String::new(),
+                kind: Kind::Contacts
+            })
+        );
+        assert_eq!(
+            super::target("INBOX"),
+            super::Target::Mailbox("INBOX".into())
         );
     }
 

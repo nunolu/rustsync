@@ -1,4 +1,5 @@
-//! Sync for email folders (MS-ASCMD 2.2.1.21).
+//! Sync (MS-ASCMD 2.2.1.21) for email folders; DAV collections (contacts)
+//! are synced by the `dav` submodule with the same key handling.
 //!
 //! Ported from Z-Push 2.7.7 `lib/request/sync.php` and the IMAP backend:
 //!
@@ -47,6 +48,10 @@ use crate::loopdetect::Window as LoopWindow;
 use crate::mail::{self, BodyPreference, Rendering};
 use crate::push::{self, Outcome, Watched};
 
+mod dav;
+
+pub use dav::{DavItem, DavState, dav_pending};
+
 /// Sync `Status` values (MS-ASCMD 2.2.3.177.16).
 mod status {
     pub const SUCCESS: &str = "1";
@@ -54,6 +59,7 @@ mod status {
     pub const PROTOCOL_ERROR: &str = "4";
     pub const SERVER_ERROR: &str = "5";
     pub const CONVERSION_ERROR: &str = "6";
+    pub const CONFLICT: &str = "7";
     pub const OBJECT_NOT_FOUND: &str = "8";
     pub const FOLDER_HIERARCHY_CHANGED: &str = "12";
     pub const REQUEST_INCOMPLETE: &str = "13";
@@ -111,12 +117,15 @@ enum DeviceCommand {
         server_id: String,
         read: Option<bool>,
         flagged: Option<bool>,
+        /// The ApplicationData (contacts, calendar items).
+        data: Option<Element>,
     },
     Delete {
         server_id: String,
     },
     Add {
         client_id: String,
+        data: Option<Element>,
     },
     Fetch {
         server_id: String,
@@ -282,16 +291,16 @@ async fn long_poll(
 ) -> Result<Option<Outcome>, HandlerError> {
     let mut watched = Vec::new();
     for c in collections {
-        let Some(mailbox) = backends
+        let Some(target) = backends
             .state
-            .mailbox_name(&ctx.device.user, &c.collection_id)
+            .folder_target(&ctx.device.user, &c.collection_id)
             .await?
         else {
             return Ok(None);
         };
         watched.push(Watched {
             collection_id: c.collection_id.clone(),
-            mailbox,
+            target,
         });
     }
     let registration = backends.push.register(&ctx.device);
@@ -346,11 +355,11 @@ async fn cached_collection(
 ) -> Result<CollectionRequest, HandlerError> {
     let key = backends
         .state
-        .latest_collection::<CollectionState>(&ctx.device, &c.id)
+        .latest_collection_key(&ctx.device, &c.id)
         .await?
         // Without a state the key is unknown; Status 3 makes the device
         // start the collection over.
-        .map_or_else(|| "invalid".to_owned(), |(k, _)| k.to_string());
+        .map_or_else(|| "invalid".to_owned(), |k| k.to_string());
     Ok(CollectionRequest {
         sync_key: key,
         collection_id: c.id.clone(),
@@ -406,8 +415,15 @@ impl Run<'_> {
         };
         let device = &self.ctx.device;
         let state = self.backends.state;
-        let Some(mailbox) = state.mailbox_name(&device.user, &req.collection_id).await? else {
-            return Ok(reply(&req.sync_key, status::FOLDER_HIERARCHY_CHANGED));
+        let mailbox = match state
+            .folder_target(&device.user, &req.collection_id)
+            .await?
+        {
+            Some(hierarchy::Target::Mailbox(m)) => m,
+            Some(hierarchy::Target::Dav(c)) if self.backends.dav.is_some() => {
+                return self.dav_collection(req, &c).await;
+            }
+            _ => return Ok(reply(&req.sync_key, status::FOLDER_HIERARCHY_CHANGED)),
         };
 
         if req.sync_key == "0" {
@@ -622,6 +638,7 @@ impl Run<'_> {
                 server_id,
                 read,
                 flagged,
+                ..
             } => {
                 let Some(uid) = known_uid(st, server_id) else {
                     return Ok(failed(s::CHANGE, server_id, status::OBJECT_NOT_FOUND));
@@ -655,7 +672,7 @@ impl Run<'_> {
                 st.items.remove(&uid);
                 Ok(None)
             }
-            DeviceCommand::Add { client_id } => Ok(Some(
+            DeviceCommand::Add { client_id, .. } => Ok(Some(
                 el(s::ADD)
                     .with(text(s::CLIENT_ID, client_id))
                     .with(text(s::STATUS, status::CONVERSION_ERROR)),
@@ -885,6 +902,7 @@ fn parse_commands(cmds: &Element) -> Vec<DeviceCommand> {
                     server_id: id(s::SERVER_ID),
                     read,
                     flagged,
+                    data: data.cloned(),
                 });
             }
             s::DELETE => out.push(DeviceCommand::Delete {
@@ -892,6 +910,7 @@ fn parse_commands(cmds: &Element) -> Vec<DeviceCommand> {
             }),
             s::ADD => out.push(DeviceCommand::Add {
                 client_id: id(s::CLIENT_ID),
+                data: c.child(s::PAGE, s::DATA).cloned(),
             }),
             s::FETCH => out.push(DeviceCommand::Fetch {
                 server_id: id(s::SERVER_ID),
@@ -1010,6 +1029,7 @@ mod tests {
             mail: &env.mail,
             smtp: &crate::smtp::fake::NoSubmission,
             push: &env.push,
+            dav: None,
         };
         handle(&test_context(Command::Sync), backends, body.as_ref())
             .await

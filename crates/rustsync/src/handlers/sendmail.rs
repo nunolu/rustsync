@@ -345,6 +345,7 @@ Subject: hello\r\n\r\nHi there\r\n";
             mail: &env.mail,
             smtp: &env.smtp,
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
+            dav: None,
         };
         match handle(&test_context(command), backends, Some(&body))
             .await

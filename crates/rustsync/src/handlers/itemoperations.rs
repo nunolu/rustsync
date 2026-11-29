@@ -296,6 +296,7 @@ a,b\r\n1,2\r\n--m--\r\n";
             mail,
             smtp: &crate::smtp::fake::NoSubmission,
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
+            dav: None,
         };
         let Reply::Wbxml(doc) = handle(
             &test_context(Command::ItemOperations),

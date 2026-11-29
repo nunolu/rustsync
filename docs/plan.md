@@ -20,7 +20,13 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    loop detection (broken-message skipping, Ping/Sync/FolderSync process loops) (PR #11);
    benchmark against Z-Push 2.7.7 ([benchmark.md](benchmark.md)): about a tenth of the
    memory per waiting device, no CPU while waiting, new mail in 0.5 s instead of up to 30 s.
-5. **Contacts and calendar**: CardDAV and CalDAV sync, recurrence, time zones,
-   MeetingResponse.
+5. **Contacts and calendar** *(in progress)*: CardDAV and CalDAV sync, recurrence, time zones,
+   MeetingResponse. Done: contacts. A DAV client for Radicale (discovery from
+   `current-user-principal`, a default address book for users who have none, ctag,
+   ETag listings, multiget, conditional PUT/DELETE); vCard 2.1/3.0/4.0 parsing with
+   limits; address books as Contacts folders; Sync both ways, with device changes
+   merged into the stored vCard so other clients' data survives; GetItemEstimate;
+   Ping and long-poll Sync poll address books (`[dav] poll_interval`). Next: calendar
+   and tasks, then MeetingResponse.
 6. **Extras**: Search, Settings, Find (16.1).
 7. **Deployment**: ISPConfig vhost snippet, systemd unit, fail2ban filter, install guide.

@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::hierarchy::Folder;
+use crate::hierarchy::{Folder, Target};
 
 /// Current schema version, stored in `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 5;
@@ -493,7 +493,8 @@ impl StateStore {
         .await
     }
 
-    /// Returns the IMAP mailbox name behind a folder id of the user.
+    /// Returns the IMAP mailbox name behind a folder id of the user;
+    /// `None` for unknown ids and for DAV collections.
     ///
     /// # Errors
     ///
@@ -503,19 +504,65 @@ impl StateStore {
         user: &str,
         folder_id: &str,
     ) -> Result<Option<String>, StateError> {
+        Ok(match self.folder_target(user, folder_id).await? {
+            Some(Target::Mailbox(name)) => Some(name),
+            _ => None,
+        })
+    }
+
+    /// Returns what a folder id of the user stands for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn folder_target(
+        &self,
+        user: &str,
+        folder_id: &str,
+    ) -> Result<Option<Target>, StateError> {
         let Ok(id) = folder_id.parse::<i64>() else {
             return Ok(None);
         };
         let user = user.to_owned();
-        self.with(move |c| {
-            c.query_row(
-                "SELECT imap_name FROM folder_id WHERE user = ?1 AND id = ?2",
-                params![user, id],
-                |r| r.get(0),
-            )
-            .optional()
-        })
-        .await
+        let key: Option<String> = self
+            .with(move |c| {
+                c.query_row(
+                    "SELECT imap_name FROM folder_id WHERE user = ?1 AND id = ?2",
+                    params![user, id],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .await?;
+        Ok(key.map(|k| crate::hierarchy::target(&k)))
+    }
+
+    /// Returns the newest sync key stored for a collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn latest_collection_key(
+        &self,
+        key: &DeviceKey,
+        collection_id: &str,
+    ) -> Result<Option<u64>, StateError> {
+        let (user, id, coll) = (
+            key.user.clone(),
+            key.device_id.clone(),
+            collection_id.to_owned(),
+        );
+        let k: Option<i64> = self
+            .with(move |c| {
+                c.query_row(
+                    "SELECT MAX(sync_key) FROM collection WHERE user = ?1 AND device_id = ?2
+                     AND collection_id = ?3",
+                    params![user, id, coll],
+                    |r| r.get(0),
+                )
+            })
+            .await?;
+        Ok(k.map(i64::cast_unsigned))
     }
 
     /// Returns a collection's state stored under `sync_key`. As with the

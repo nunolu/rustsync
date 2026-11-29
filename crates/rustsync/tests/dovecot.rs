@@ -81,6 +81,7 @@ impl Env {
             mail: &self.connector,
             smtp: &NoSmtp,
             push: &self.push,
+            dav: None,
         }
     }
 

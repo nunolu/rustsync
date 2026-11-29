@@ -9,7 +9,9 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 use rustsync::auth::{CachedAuthenticator, ImapAuthenticator};
-use rustsync::config::Config;
+use rustsync::config::{Config, PushConfig};
+use rustsync::dav::DavStore;
+use rustsync::dav::client::DavClient;
 use rustsync::http::{AppState, router};
 use rustsync::imap::ImapConnector;
 use rustsync::push::Push;
@@ -78,12 +80,23 @@ async fn serve(config: Config) -> std::io::Result<()> {
         Duration::from_secs(config.auth.cache_ttl),
     )
     .map_err(std::io::Error::other)?;
+    let dav: Option<Arc<dyn DavStore>> = match &config.dav {
+        Some(d) => Some(Arc::new(DavClient::new(d).map_err(std::io::Error::other)?)),
+        None => None,
+    };
     let state = AppState {
         auth: Arc::new(auth),
         state: store,
         mail: Arc::new(ImapConnector::new(config.imap.clone())),
         smtp: Arc::new(SmtpClient::new(config.smtp())),
-        push: Arc::new(Push::new(config.push.clone())),
+        push: Arc::new(Push::new(PushConfig {
+            dav_poll_interval: config
+                .dav
+                .as_ref()
+                .map_or(config.push.dav_poll_interval, |d| d.poll_interval),
+            ..config.push.clone()
+        })),
+        dav,
     };
     let push = Arc::clone(&state.push);
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();

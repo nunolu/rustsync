@@ -103,7 +103,8 @@ pub async fn handle(
     };
     let names = mailboxes.iter().map(|m| m.name.clone()).collect();
     let ids = backends.state.folder_ids(&ctx.device.user, names).await?;
-    let current = hierarchy::build(&mailboxes, &ids);
+    let mut current = hierarchy::build(&mailboxes, &ids);
+    current.extend(dav_folders(ctx, backends, &known).await?);
     let changes = hierarchy::diff(&known, &current);
 
     let new_key = if initial || changes.count() > 0 {
@@ -133,6 +134,37 @@ pub async fn handle(
             .with(text(fh::SYNC_KEY, &new_key.to_string()))
             .with(list),
     ))
+}
+
+/// The DAV collections as folders. When the DAV server cannot be reached,
+/// the DAV folders the device already has are kept, so that its contacts
+/// and calendars are not deleted.
+async fn dav_folders(
+    ctx: &Context,
+    backends: Backends<'_>,
+    known: &[Folder],
+) -> Result<Vec<Folder>, HandlerError> {
+    let Some(dav) = backends.dav else {
+        return Ok(Vec::new());
+    };
+    match dav.collections(ctx.dav_login()).await {
+        Ok(collections) => {
+            let keys = collections
+                .iter()
+                .map(|c| hierarchy::dav_key(c.kind, &c.href))
+                .collect();
+            let ids = backends.state.folder_ids(&ctx.device.user, keys).await?;
+            Ok(hierarchy::build_dav(&collections, &ids))
+        }
+        Err(e) => {
+            tracing::warn!(user = %ctx.device.user, "listing DAV collections: {e}");
+            Ok(known
+                .iter()
+                .filter(|f| hierarchy::is_dav_key(&f.imap_name))
+                .cloned()
+                .collect())
+        }
+    }
 }
 
 fn folder(tag: u8, f: &Folder) -> Element {
@@ -201,6 +233,7 @@ mod tests {
             mail,
             smtp: &crate::smtp::fake::NoSubmission,
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
+            dav: None,
         };
         let reply = handle(&test_context(Command::FolderSync), backends, body.as_ref())
             .await
@@ -334,6 +367,64 @@ mod tests {
         assert_eq!(r.status, "10");
         let r = run(&state, &mail, Some(Element::new(fh::PAGE, fh::FOLDER_SYNC))).await;
         assert_eq!(r.status, "10");
+    }
+
+    #[tokio::test]
+    async fn dav_collections_become_folders_and_survive_outages() {
+        let state = StateStore::in_memory().unwrap();
+        let mail = fake(vec![mb("INBOX", None)]);
+        let dav = crate::dav::fake::FakeDav::with_addressbook();
+        let run = |key: &'static str| {
+            let (state, mail, dav) = (&state, &mail, &dav);
+            async move {
+                let backends = Backends {
+                    state,
+                    mail,
+                    smtp: &crate::smtp::fake::NoSubmission,
+                    push: &crate::push::Push::new(crate::config::PushConfig::default()),
+                    dav: Some(dav),
+                };
+                match handle(
+                    &test_context(Command::FolderSync),
+                    backends,
+                    Some(&request(key)),
+                )
+                .await
+                .unwrap()
+                {
+                    Reply::Wbxml(d) | Reply::WbxmlWithProtocolHeaders(d) => d,
+                    Reply::NotImplemented | Reply::Empty => panic!(),
+                }
+            }
+        };
+        let doc = run("0").await;
+        let ch = doc.child(fh::PAGE, fh::CHANGES).unwrap();
+        let contacts = ch
+            .elements()
+            .find(|e| {
+                e.child(fh::PAGE, fh::DISPLAY_NAME)
+                    .and_then(Element::text)
+                    .as_deref()
+                    == Some("Contacts")
+            })
+            .unwrap();
+        assert_eq!(
+            contacts
+                .child(fh::PAGE, fh::TYPE)
+                .unwrap()
+                .text()
+                .as_deref(),
+            Some("9")
+        );
+
+        // Radicale is down: nothing is removed.
+        dav.server().down = true;
+        let doc = run("1").await;
+        assert_eq!(
+            doc.child(fh::PAGE, fh::SYNC_KEY).unwrap().text().as_deref(),
+            Some("1")
+        );
+        assert_eq!(changes(&doc), []);
     }
 
     #[tokio::test]

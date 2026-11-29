@@ -27,6 +27,7 @@ use rustsync_wbxml::Element;
 use serde::{Deserialize, Serialize};
 
 use super::{Backends, Context, HandlerError, Reply};
+use crate::hierarchy::Target;
 use crate::loopdetect::HIERARCHY;
 use crate::push::{self, Outcome, Watched};
 
@@ -145,14 +146,22 @@ pub async fn handle(
 
     let mut watched = Vec::new();
     for f in &params.folders {
-        let Some(mailbox) = backends.state.mailbox_name(&ctx.device.user, &f.id).await? else {
+        let Some(target) = backends
+            .state
+            .folder_target(&ctx.device.user, &f.id)
+            .await?
+        else {
             tracing::info!(user = %ctx.device.user, folder = %f.id, "Ping on unknown folder");
             return Ok(only(status::FOLDER_SYNC_REQUIRED));
         };
-        if f.class.eq_ignore_ascii_case("Email") {
+        let watch = match &target {
+            Target::Mailbox(_) => f.class.eq_ignore_ascii_case("Email"),
+            Target::Dav(_) => backends.dav.is_some(),
+        };
+        if watch {
             watched.push(Watched {
                 collection_id: f.id.clone(),
-                mailbox,
+                target,
             });
         }
     }
@@ -271,23 +280,34 @@ mod tests {
     struct Env {
         state: StateStore,
         mail: FakeMail,
+        dav: crate::dav::fake::FakeDav,
         push: Push,
         inbox: String,
         trash: String,
+        contacts: String,
     }
 
     async fn env() -> Env {
         let state = StateStore::in_memory().unwrap();
+        let card = crate::hierarchy::dav_key(crate::dav::Kind::Contacts, "/u/contacts/");
         let ids = state
-            .folder_ids("nuno@example.org", vec!["INBOX".into(), "Trash".into()])
+            .folder_ids(
+                "nuno@example.org",
+                vec!["INBOX".into(), "Trash".into(), card.clone()],
+            )
             .await
             .unwrap();
         Env {
             state,
             mail: FakeMail::with_mailboxes(&[("INBOX", None), ("Trash", None)]),
-            push: Push::new(PushConfig::default()),
+            dav: crate::dav::fake::FakeDav::with_addressbook(),
+            push: Push::new(PushConfig {
+                dav_poll_interval: 1,
+                ..PushConfig::default()
+            }),
             inbox: ids["INBOX"].to_string(),
             trash: ids["Trash"].to_string(),
+            contacts: ids[&card].to_string(),
         }
     }
 
@@ -298,6 +318,7 @@ mod tests {
                 mail: &self.mail,
                 smtp: &crate::smtp::fake::NoSubmission,
                 push: &self.push,
+                dav: Some(&self.dav),
             }
         }
 
@@ -375,6 +396,36 @@ mod tests {
 
     fn message(subject: &str) -> String {
         format!("From: a@example.org\r\nSubject: {subject}\r\n\r\nbody\r\n")
+    }
+
+    #[tokio::test]
+    async fn contacts_changes_end_the_ping() {
+        let env = env().await;
+        env.dav
+            .server()
+            .store("/u/contacts/a.vcf", "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n");
+        env.sync_up(&env.contacts).await;
+        env.sync_up(&env.inbox).await;
+        let dav = env.dav.clone();
+        let change = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            dav.server()
+                .store("/u/contacts/b.vcf", "BEGIN:VCARD\r\nFN:B\r\nEND:VCARD\r\n");
+        });
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            env.ping(Some(request(
+                Some("60"),
+                &[(&env.inbox, "Email"), (&env.contacts, "Contacts")],
+            ))),
+        )
+        .await
+        .unwrap();
+        change.await.unwrap();
+        assert_eq!(status(&r), "2");
+        assert_eq!(folders(&r), std::slice::from_ref(&env.contacts));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[tokio::test]

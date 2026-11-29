@@ -14,6 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use rustsync_eas::{Command, ProtocolVersion, RequestParams};
 
 use crate::auth::{AuthResult, Authenticator};
+use crate::dav::DavStore;
 use crate::handlers::{self, Backends, Context, Credentials, HandlerError, Reply};
 use crate::imap::MailStore;
 use crate::push::Push;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub smtp: Arc<dyn Submission>,
     /// Waiting devices.
     pub push: Arc<Push>,
+    /// Contacts and calendars, if configured.
+    pub dav: Option<Arc<dyn DavStore>>,
 }
 
 /// Content type of ActiveSync request and response bodies.
@@ -153,6 +156,7 @@ async fn activesync(
         mail: state.mail.as_ref(),
         smtp: state.smtp.as_ref(),
         push: &state.push,
+        dav: state.dav.as_deref(),
     };
     reply_response(
         command,
@@ -375,6 +379,7 @@ mod tests {
             mail: Arc::new(FakeMail::with_mailboxes(&[("INBOX", None)])),
             smtp: Arc::new(crate::smtp::fake::NoSubmission),
             push: Arc::new(crate::push::Push::new(crate::config::PushConfig::default())),
+            dav: None,
         })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
     }

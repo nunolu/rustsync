@@ -36,5 +36,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "vcard_convert"
+path = "fuzz_targets/vcard_convert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dav_xml"
+path = "fuzz_targets/dav_xml.rs"
+test = false
+doc = false
+bench = false
+
 # Keep the fuzz crate out of the main workspace.
 [workspace]

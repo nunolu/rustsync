@@ -200,6 +200,7 @@ mod tests {
             mail,
             smtp: &crate::smtp::fake::NoSubmission,
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
+            dav: None,
         };
         let Reply::Wbxml(doc) = handle(&test_context(Command::MoveItems), backends, Some(&root))
             .await
