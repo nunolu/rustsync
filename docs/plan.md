@@ -1,0 +1,14 @@
+# Roadmap
+
+Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
+
+1. **Groundwork**: workspace, CI, licence, WBXML codec, fuzzing. *(this PR)*
+2. **Protocol core**: HTTP endpoint, OPTIONS, Autodiscover, Basic auth via IMAP LOGIN,
+   EAS code pages, Provision, FolderSync, state store.
+3. **Email**: Sync for mail, body preferences, ItemOperations, MoveItems, flags,
+   SendMail, SmartReply, SmartForward.
+4. **Push**: Ping on IMAP IDLE, heartbeat, loop detection. Benchmark against Z-Push.
+5. **Contacts and calendar**: CardDAV and CalDAV sync, recurrence, time zones,
+   MeetingResponse.
+6. **Extras**: Search, Settings, Find (16.1).
+7. **Deployment**: ISPConfig vhost snippet, systemd unit, fail2ban filter, install guide.

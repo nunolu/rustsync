@@ -1,0 +1,12 @@
+[package]
+name = "rustsync-wbxml"
+description = "WBXML 1.3 codec as used by Exchange ActiveSync (MS-ASWBXML)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
