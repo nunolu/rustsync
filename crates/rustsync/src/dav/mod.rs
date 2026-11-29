@@ -2,7 +2,7 @@
 //!
 //! [`DavStore`] is what the handlers use; [`client::DavClient`] talks to
 //! the DAV server (Radicale) over HTTP with the user's own login, and
-//! [`fake::FakeDav`] serves tests.
+//! `fake::FakeDav` (test builds only) serves tests.
 //!
 //! Collections are found as RFC 6764/4791/6352 describe it and as Z-Push
 //! 2.7.7 `backend/carddav/carddav.php` (`discoverAddressbooks`) does: the
