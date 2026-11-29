@@ -1,15 +1,17 @@
-//! IMAP access for mail data (folders now; messages in the Sync phase).
+//! IMAP access for mail data: mailboxes, message state, messages, flags.
 //!
 //! Each request opens its own logged-in session. Connection reuse comes with
 //! the push phase, where sessions are long-lived.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_imap::types::NameAttribute;
+use async_imap::types::{Flag, NameAttribute};
+use chrono::NaiveDate;
 use futures_util::TryStreamExt as _;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -140,25 +142,330 @@ impl ImapConnector {
     }
 }
 
-/// Boxed future returned by [`MailStore`] methods.
+/// Boxed future returned by [`MailStore`] and [`MailSession`] methods.
 pub type MailFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ImapError>> + Send + 'a>>;
 
-/// The mail operations handlers need, so they can be tested without a server.
+/// Opens mail sessions, so handlers can be tested without a server.
 pub trait MailStore: Send + Sync {
-    /// Lists the user's mailboxes.
-    fn mailboxes<'a>(&'a self, user: &'a str, password: &'a str) -> MailFuture<'a, Vec<Mailbox>>;
+    /// Logs in as the user.
+    fn open<'a>(&'a self, user: &'a str, password: &'a str)
+    -> MailFuture<'a, Box<dyn MailSession>>;
+}
+
+/// Message flags ActiveSync cares about, as a bit set.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct Flags(pub u8);
+
+impl Flags {
+    /// `\Seen`
+    pub const SEEN: u8 = 1;
+    /// `\Flagged`
+    pub const FLAGGED: u8 = 2;
+    /// `\Answered`
+    pub const ANSWERED: u8 = 4;
+    /// `$Forwarded`
+    pub const FORWARDED: u8 = 8;
+
+    /// Whether all bits of `bit` are set.
+    #[must_use]
+    pub const fn has(self, bit: u8) -> bool {
+        self.0 & bit == bit
+    }
+
+    fn from_imap<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Self {
+        let mut bits = 0;
+        for f in flags {
+            bits |= match f {
+                Flag::Seen => Self::SEEN,
+                Flag::Flagged => Self::FLAGGED,
+                Flag::Answered => Self::ANSWERED,
+                Flag::Custom(c) if c.eq_ignore_ascii_case("$Forwarded") => Self::FORWARDED,
+                _ => 0,
+            };
+        }
+        Self(bits)
+    }
+}
+
+/// The messages of a mailbox, as far as a sync needs them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderState {
+    /// `UIDVALIDITY`; a change invalidates all UIDs.
+    pub uid_validity: u32,
+    /// Every UID in the mailbox.
+    pub all: BTreeSet<u32>,
+    /// Flags of the messages inside the sync window.
+    pub window: BTreeMap<u32, Flags>,
+}
+
+/// One message as fetched from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMessage {
+    /// The message UID.
+    pub uid: u32,
+    /// Current flags.
+    pub flags: Flags,
+    /// `INTERNALDATE` as a Unix timestamp.
+    pub internal_date: Option<i64>,
+    /// The full RFC 5322 message.
+    pub raw: Vec<u8>,
+}
+
+/// A logged-in mail session.
+pub trait MailSession: Send {
+    /// Lists all mailboxes.
+    fn mailboxes(&mut self) -> MailFuture<'_, Vec<Mailbox>>;
+
+    /// Reads the UIDs of a mailbox and the flags of messages received on or
+    /// after `since` (all messages when `None`).
+    fn folder_state<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        since: Option<NaiveDate>,
+    ) -> MailFuture<'a, FolderState>;
+
+    /// Fetches complete messages. UIDs that no longer exist are left out.
+    fn fetch<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        uids: &'a [u32],
+    ) -> MailFuture<'a, Vec<RawMessage>>;
+
+    /// Sets (`on`) or clears a flag bit ([`Flags::SEEN`] or [`Flags::FLAGGED`]).
+    fn set_flag<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        uid: u32,
+        bit: u8,
+        on: bool,
+    ) -> MailFuture<'a, ()>;
+
+    /// Moves a message to `target`, or deletes it for good when `target` is
+    /// `None`.
+    fn remove<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        uid: u32,
+        target: Option<&'a str>,
+    ) -> MailFuture<'a, ()>;
+
+    /// Ends the session (best effort).
+    fn logout(self: Box<Self>) -> MailFuture<'static, ()>;
 }
 
 impl MailStore for ImapConnector {
-    fn mailboxes<'a>(&'a self, user: &'a str, password: &'a str) -> MailFuture<'a, Vec<Mailbox>> {
+    fn open<'a>(
+        &'a self,
+        user: &'a str,
+        password: &'a str,
+    ) -> MailFuture<'a, Box<dyn MailSession>> {
         Box::pin(async move {
-            let mut session = self.login(user, password).await?;
-            let list = list_mailboxes(&mut session).await;
-            // Best effort: the answer is already known.
-            let _ = session.logout().await;
-            list
+            let session = self.login(user, password).await?;
+            Ok(Box::new(ImapSession {
+                session,
+                selected: None,
+            }) as Box<dyn MailSession>)
         })
     }
+}
+
+/// Longest time one IMAP command may take.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn bounded<T>(f: impl Future<Output = Result<T, ImapError>>) -> Result<T, ImapError> {
+    timeout(COMMAND_TIMEOUT, f)
+        .await
+        .map_err(|_| ImapError::Timeout)?
+}
+
+/// [`MailSession`] over a real IMAP connection.
+struct ImapSession {
+    session: Session,
+    /// The selected mailbox and its UIDVALIDITY.
+    selected: Option<(String, u32)>,
+}
+
+impl ImapSession {
+    async fn select(&mut self, mailbox: &str) -> Result<u32, ImapError> {
+        if let Some((name, validity)) = &self.selected
+            && name == mailbox
+        {
+            return Ok(*validity);
+        }
+        self.selected = None;
+        let mb = self.session.select(mailbox).await?;
+        let validity = mb.uid_validity.unwrap_or(0);
+        self.selected = Some((mailbox.to_owned(), validity));
+        Ok(validity)
+    }
+}
+
+/// Formats a UID set: `1,3,5`. Callers keep lists short (one window).
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl MailSession for ImapSession {
+    fn mailboxes(&mut self) -> MailFuture<'_, Vec<Mailbox>> {
+        Box::pin(bounded(list_mailboxes(&mut self.session)))
+    }
+
+    fn folder_state<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        since: Option<NaiveDate>,
+    ) -> MailFuture<'a, FolderState> {
+        Box::pin(bounded(async move {
+            let uid_validity = self.select(mailbox).await?;
+            let all: BTreeSet<u32> = self.session.uid_search("ALL").await?.into_iter().collect();
+            let in_window: Vec<u32> = match since {
+                None => all.iter().copied().collect(),
+                Some(date) => {
+                    let query = format!("SINCE {}", date.format("%-d-%b-%Y"));
+                    let mut v: Vec<u32> =
+                        self.session.uid_search(query).await?.into_iter().collect();
+                    v.sort_unstable();
+                    v
+                }
+            };
+            let mut window = BTreeMap::new();
+            if !in_window.is_empty() {
+                // One range covers everything; we keep only the window's UIDs.
+                let (first, last) = (in_window[0], in_window[in_window.len() - 1]);
+                let wanted: BTreeSet<u32> = in_window.into_iter().collect();
+                let fetches: Vec<_> = self
+                    .session
+                    .uid_fetch(format!("{first}:{last}"), "(UID FLAGS)")
+                    .await?
+                    .try_collect()
+                    .await?;
+                for f in &fetches {
+                    if let Some(uid) = f.uid.filter(|u| wanted.contains(u)) {
+                        window.insert(uid, Flags::from_imap(f.flags()));
+                    }
+                }
+            }
+            Ok(FolderState {
+                uid_validity,
+                all,
+                window,
+            })
+        }))
+    }
+
+    fn fetch<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        uids: &'a [u32],
+    ) -> MailFuture<'a, Vec<RawMessage>> {
+        Box::pin(bounded(async move {
+            if uids.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.select(mailbox).await?;
+            let fetches: Vec<_> = self
+                .session
+                .uid_fetch(uid_set(uids), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+                .await?
+                .try_collect()
+                .await?;
+            Ok(fetches
+                .iter()
+                .filter_map(|f| {
+                    Some(RawMessage {
+                        uid: f.uid?,
+                        flags: Flags::from_imap(f.flags()),
+                        internal_date: f.internal_date().map(|d| d.timestamp()),
+                        raw: f.body()?.to_vec(),
+                    })
+                })
+                .collect())
+        }))
+    }
+
+    fn set_flag<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        uid: u32,
+        bit: u8,
+        on: bool,
+    ) -> MailFuture<'a, ()> {
+        Box::pin(bounded(async move {
+            let flag = match bit {
+                Flags::SEEN => "\\Seen",
+                Flags::FLAGGED => "\\Flagged",
+                _ => return Ok(()),
+            };
+            self.select(mailbox).await?;
+            let op = if on { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
+            let _: Vec<_> = self
+                .session
+                .uid_store(uid.to_string(), format!("{op} ({flag})"))
+                .await?
+                .try_collect()
+                .await?;
+            Ok(())
+        }))
+    }
+
+    fn remove<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        uid: u32,
+        target: Option<&'a str>,
+    ) -> MailFuture<'a, ()> {
+        Box::pin(bounded(async move {
+            self.select(mailbox).await?;
+            if let Some(target) = target {
+                // Dovecot has MOVE (RFC 6851).
+                self.session.uid_mv(uid.to_string(), target).await?;
+            } else {
+                let _: Vec<_> = self
+                    .session
+                    .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
+                    .await?
+                    .try_collect()
+                    .await?;
+                // UID EXPUNGE (RFC 4315) only removes this message.
+                let _: Vec<_> = self
+                    .session
+                    .uid_expunge(uid.to_string())
+                    .await?
+                    .try_collect()
+                    .await?;
+            }
+            Ok(())
+        }))
+    }
+
+    fn logout(mut self: Box<Self>) -> MailFuture<'static, ()> {
+        Box::pin(async move {
+            let _ = timeout(Duration::from_secs(5), self.session.logout()).await;
+            Ok(())
+        })
+    }
+}
+
+/// Logs in, lists the mailboxes and logs out.
+///
+/// # Errors
+///
+/// Returns [`ImapError`] if login or LIST fails.
+pub async fn list_for(
+    store: &dyn MailStore,
+    user: &str,
+    password: &str,
+) -> Result<Vec<Mailbox>, ImapError> {
+    let mut session = store.open(user, password).await?;
+    let list = session.mailboxes().await;
+    session.logout().await?;
+    list
 }
 
 /// Reads the greeting and upgrades with STARTTLS.
@@ -295,6 +602,233 @@ pub fn decode_mutf7(name: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// An in-memory mail server for handler tests.
+#[cfg(test)]
+pub mod fake {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::must_use_candidate,
+        clippy::missing_panics_doc
+    )]
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+
+    use chrono::NaiveDate;
+
+    use super::{
+        Flags, FolderState, ImapError, MailFuture, MailSession, MailStore, Mailbox, RawMessage,
+    };
+
+    /// One stored message.
+    #[derive(Debug, Clone)]
+    pub struct Message {
+        /// Flags.
+        pub flags: Flags,
+        /// Received, as Unix time.
+        pub date: i64,
+        /// RFC 5322 source.
+        pub raw: Vec<u8>,
+    }
+
+    /// One mailbox's messages.
+    #[derive(Debug, Clone, Default)]
+    pub struct Folder {
+        /// UIDVALIDITY.
+        pub validity: u32,
+        /// Next UID to assign.
+        pub next_uid: u32,
+        /// Messages by UID.
+        pub messages: BTreeMap<u32, Message>,
+    }
+
+    /// The server's content.
+    #[derive(Debug, Default)]
+    pub struct Server {
+        /// Mailboxes as LIST returns them.
+        pub mailboxes: Vec<Mailbox>,
+        /// Message stores by mailbox name.
+        pub folders: BTreeMap<String, Folder>,
+        /// Make every call fail.
+        pub down: bool,
+    }
+
+    impl Server {
+        /// Appends a message and returns its UID.
+        pub fn append(&mut self, mailbox: &str, date: i64, flags: u8, raw: &str) -> u32 {
+            let f = self
+                .folders
+                .entry(mailbox.to_owned())
+                .or_insert_with(|| Folder {
+                    validity: 1,
+                    next_uid: 1,
+                    ..Folder::default()
+                });
+            let uid = f.next_uid;
+            f.next_uid += 1;
+            f.messages.insert(
+                uid,
+                Message {
+                    flags: Flags(flags),
+                    date,
+                    raw: raw.as_bytes().to_vec(),
+                },
+            );
+            uid
+        }
+    }
+
+    /// A [`MailStore`] backed by a shared [`Server`].
+    #[derive(Clone, Default)]
+    pub struct FakeMail(pub Arc<Mutex<Server>>);
+
+    impl FakeMail {
+        /// A server with the given mailboxes (no delimiter tricks: `.`).
+        pub fn with_mailboxes(names: &[(&str, Option<super::SpecialUse>)]) -> Self {
+            let server = Server {
+                mailboxes: names
+                    .iter()
+                    .map(|(n, s)| Mailbox {
+                        name: (*n).to_owned(),
+                        delimiter: Some('.'),
+                        special: *s,
+                        selectable: true,
+                    })
+                    .collect(),
+                ..Server::default()
+            };
+            Self(Arc::new(Mutex::new(server)))
+        }
+
+        /// Locks the server for inspection or changes.
+        pub fn server(&self) -> std::sync::MutexGuard<'_, Server> {
+            self.0.lock().unwrap()
+        }
+    }
+
+    impl MailStore for FakeMail {
+        fn open<'a>(&'a self, _: &'a str, _: &'a str) -> MailFuture<'a, Box<dyn MailSession>> {
+            let down = self.server().down;
+            let session = Box::new(self.clone()) as Box<dyn MailSession>;
+            Box::pin(async move {
+                if down {
+                    Err(ImapError::Timeout)
+                } else {
+                    Ok(session)
+                }
+            })
+        }
+    }
+
+    fn ready<'a, T: Send + 'a>(v: Result<T, ImapError>) -> MailFuture<'a, T> {
+        Box::pin(async move { v })
+    }
+
+    impl MailSession for FakeMail {
+        fn mailboxes(&mut self) -> MailFuture<'_, Vec<Mailbox>> {
+            let s = self.server();
+            ready(if s.down {
+                Err(ImapError::Timeout)
+            } else {
+                Ok(s.mailboxes.clone())
+            })
+        }
+
+        fn folder_state<'a>(
+            &'a mut self,
+            mailbox: &'a str,
+            since: Option<NaiveDate>,
+        ) -> MailFuture<'a, FolderState> {
+            let s = self.server();
+            if s.down {
+                return ready(Err(ImapError::Timeout));
+            }
+            let f = s.folders.get(mailbox).cloned().unwrap_or(Folder {
+                validity: 1,
+                ..Folder::default()
+            });
+            let cutoff = since.map(|d| d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp());
+            let all: BTreeSet<u32> = f.messages.keys().copied().collect();
+            let window = f
+                .messages
+                .iter()
+                .filter(|(_, m)| cutoff.is_none_or(|c| m.date >= c))
+                .map(|(u, m)| (*u, m.flags))
+                .collect();
+            ready(Ok(FolderState {
+                uid_validity: f.validity,
+                all,
+                window,
+            }))
+        }
+
+        fn fetch<'a>(
+            &'a mut self,
+            mailbox: &'a str,
+            uids: &'a [u32],
+        ) -> MailFuture<'a, Vec<RawMessage>> {
+            let s = self.server();
+            let out = s.folders.get(mailbox).map_or_else(Vec::new, |f| {
+                uids.iter()
+                    .filter_map(|u| {
+                        f.messages.get(u).map(|m| RawMessage {
+                            uid: *u,
+                            flags: m.flags,
+                            internal_date: Some(m.date),
+                            raw: m.raw.clone(),
+                        })
+                    })
+                    .collect()
+            });
+            ready(Ok(out))
+        }
+
+        fn set_flag<'a>(
+            &'a mut self,
+            mailbox: &'a str,
+            uid: u32,
+            bit: u8,
+            on: bool,
+        ) -> MailFuture<'a, ()> {
+            let mut s = self.server();
+            if let Some(m) = s
+                .folders
+                .get_mut(mailbox)
+                .and_then(|f| f.messages.get_mut(&uid))
+            {
+                m.flags = Flags(if on {
+                    m.flags.0 | bit
+                } else {
+                    m.flags.0 & !bit
+                });
+            }
+            ready(Ok(()))
+        }
+
+        fn remove<'a>(
+            &'a mut self,
+            mailbox: &'a str,
+            uid: u32,
+            target: Option<&'a str>,
+        ) -> MailFuture<'a, ()> {
+            let mut s = self.server();
+            let msg = s
+                .folders
+                .get_mut(mailbox)
+                .and_then(|f| f.messages.remove(&uid));
+            if let (Some(m), Some(t)) = (msg, target) {
+                let raw = String::from_utf8(m.raw).unwrap();
+                s.append(t, m.date, m.flags.0, &raw);
+            }
+            ready(Ok(()))
+        }
+
+        fn logout(self: Box<Self>) -> MailFuture<'static, ()> {
+            ready(Ok(()))
+        }
+    }
 }
 
 #[cfg(test)]

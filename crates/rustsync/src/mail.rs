@@ -1,0 +1,688 @@
+//! Converts an RFC 5322 message into ActiveSync Email `ApplicationData`.
+//!
+//! Ported from Z-Push 2.7.7 `backend/imap/imap.php` (`GetMessage`) and the
+//! field order of `lib/syncobjects/syncmail.php` (ActiveSync 14.0 and later):
+//!
+//! - The body type is the best of the requested types: HTML, then MIME,
+//!   then plain text. MIME wins whenever the device asked for it, for iOS
+//!   devices that prefer HTML, and for S/MIME messages.
+//! - MIME bodies are the original message and are never truncated; plain
+//!   and HTML bodies are cut at the requested size on a character boundary.
+//! - `DateReceived` comes from the `Date` header, falling back to the IMAP
+//!   INTERNALDATE.
+//! - Importance comes from `Importance` or `X-Priority`; normal otherwise.
+//!
+//! Attachments (and ItemOperations to fetch them) come in a later change;
+//! MIME bodies already carry them.
+
+use std::fmt::Write as _;
+
+use mail_parser::{Address, MessageParser, MimeHeaders as _, PartType};
+use rustsync_eas::codepage::{air_sync_base as asb, email as em, email2 as em2};
+use rustsync_wbxml::{Element, Node};
+use serde::{Deserialize, Serialize};
+
+use crate::imap::{Flags, RawMessage};
+
+/// ActiveSync body types (MS-ASAIRS 2.2.2.22.1).
+pub mod body_type {
+    /// Plain text.
+    pub const PLAIN: u8 = 1;
+    /// HTML.
+    pub const HTML: u8 = 2;
+    /// RTF (not produced).
+    pub const RTF: u8 = 3;
+    /// Full MIME message.
+    pub const MIME: u8 = 4;
+}
+
+/// Longest preview the protocol allows (MS-ASAIRS 2.2.2.37).
+const MAX_PREVIEW: usize = 255;
+/// Code page id for UTF-8.
+const CPID_UTF8: &str = "65001";
+
+/// One `BodyPreference` from the device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyPreference {
+    /// Requested body type.
+    pub kind: u8,
+    /// Truncate the body to this many bytes.
+    pub truncation: Option<u32>,
+    /// Send no data at all when the body would be truncated.
+    pub all_or_none: bool,
+    /// Preview length (ActiveSync 14.0 and later).
+    pub preview: Option<u32>,
+}
+
+/// How the device wants messages rendered.
+#[derive(Debug, Clone, Copy)]
+pub struct Rendering<'a> {
+    /// The device's body preferences.
+    pub prefs: &'a [BodyPreference],
+    /// iOS devices (`iPhone`, `iPad`, `iPod`) get MIME instead of HTML.
+    pub ios: bool,
+}
+
+impl Rendering<'_> {
+    /// Whether `device_type` is an Apple iOS device, as Z-Push checks.
+    #[must_use]
+    pub fn is_ios(device_type: &str) -> bool {
+        ["iphone", "ipad", "ipod"]
+            .iter()
+            .any(|t| device_type.eq_ignore_ascii_case(t))
+    }
+
+    fn pref(&self, kind: u8) -> Option<&BodyPreference> {
+        self.prefs.iter().find(|p| p.kind == kind)
+    }
+}
+
+/// S/MIME classification of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Smime {
+    None,
+    Signed,
+    Encrypted,
+}
+
+/// Builds the Email `ApplicationData` for a full Add or Fetch.
+#[must_use]
+pub fn application_data(msg: &RawMessage, render: Rendering<'_>) -> Element {
+    let parsed = MessageParser::default().parse(&msg.raw);
+    let mut data = Element::new(asb_page_airsync(), rustsync_eas::codepage::air_sync::DATA);
+
+    let Some(m) = parsed else {
+        // Unparseable: still give the device something it can show.
+        data = data
+            .with(text(em::PAGE, em::SUBJECT, ""))
+            .with(text(
+                em::PAGE,
+                em::DATE_RECEIVED,
+                &date(msg.internal_date.unwrap_or(0)),
+            ))
+            .with(text(em::PAGE, em::READ, read(msg.flags)))
+            .with(text(em::PAGE, em::MESSAGE_CLASS, "IPM.Note"));
+        return data.with(body(body_type::MIME, &msg.raw, None, false));
+    };
+
+    let smime = match m.content_type() {
+        Some(ct)
+            if ct.ctype().eq_ignore_ascii_case("multipart")
+                && ct
+                    .subtype()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("signed")) =>
+        {
+            Smime::Signed
+        }
+        Some(ct)
+            if ct.ctype().eq_ignore_ascii_case("application")
+                && ct.subtype().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("pkcs7-mime") || s.eq_ignore_ascii_case("x-pkcs7-mime")
+                }) =>
+        {
+            Smime::Encrypted
+        }
+        _ => Smime::None,
+    };
+
+    let mut display_to = None;
+    let to = m.to().map(|a| addresses(a, &mut display_to));
+    let cc = m.cc().map(|a| addresses(a, &mut None));
+    let from = m.from().map(|a| addresses(a, &mut None));
+    let reply_to = m.reply_to().map(|a| addresses(a, &mut None));
+    let subject = m.subject().unwrap_or_default();
+    let thread_topic = m
+        .header_raw("Thread-Topic")
+        .map_or_else(|| subject.to_owned(), |t| t.trim().to_owned());
+    let received = m
+        .date()
+        .map(mail_parser::DateTime::to_timestamp)
+        .or(msg.internal_date)
+        .unwrap_or(0);
+
+    for (tag, value) in [(em::TO, &to), (em::CC, &cc), (em::FROM, &from)] {
+        if let Some(v) = value.as_deref().filter(|v| !v.is_empty()) {
+            data = data.with(text(em::PAGE, tag, v));
+        }
+    }
+    data = data
+        .with(text(em::PAGE, em::SUBJECT, subject))
+        .with(text(em::PAGE, em::THREAD_TOPIC, &thread_topic))
+        .with(text(em::PAGE, em::DATE_RECEIVED, &date(received)));
+    if let Some(d) = display_to.filter(|d: &String| !d.is_empty()) {
+        data = data.with(text(em::PAGE, em::DISPLAY_TO, &d));
+    }
+    data = data
+        .with(text(em::PAGE, em::IMPORTANCE, importance(&m)))
+        .with(text(em::PAGE, em::READ, read(msg.flags)))
+        .with(text(
+            em::PAGE,
+            em::MESSAGE_CLASS,
+            match smime {
+                Smime::None => "IPM.Note",
+                Smime::Signed => "IPM.Note.SMIME.MultipartSigned",
+                Smime::Encrypted => "IPM.Note.SMIME",
+            },
+        ));
+    if let Some(r) = reply_to.as_deref().filter(|v| !v.is_empty()) {
+        data = data.with(text(em::PAGE, em::REPLY_TO, r));
+    }
+    data = data.with(text(em::PAGE, em::INTERNET_CPID, CPID_UTF8));
+
+    let (kind, body_el) = message_body(&m, msg, render, smime);
+    data = data.with(body_el);
+
+    data = data
+        .with(text(
+            em::PAGE,
+            em::CONTENT_CLASS,
+            "urn:content-classes:message",
+        ))
+        .with(flag(msg.flags))
+        .with(text(
+            asb::PAGE,
+            asb::NATIVE_BODY_TYPE,
+            digit(if kind == body_type::MIME {
+                body_type::PLAIN
+            } else {
+                kind
+            }),
+        ))
+        .with(text(
+            em2::PAGE,
+            em2::LAST_VERB_EXECUTED,
+            last_verb(msg.flags),
+        ));
+    data
+}
+
+/// Chooses the body type (Z-Push `GetBodyPreferenceBestMatch` and
+/// `GetMessage`) and builds the `Body` element.
+fn message_body(
+    m: &mail_parser::Message<'_>,
+    msg: &RawMessage,
+    render: Rendering<'_>,
+    smime: Smime,
+) -> (u8, Element) {
+    // Body type selection (Z-Push GetBodyPreferenceBestMatch + GetMessage).
+    let requested = |k| render.prefs.iter().any(|p| p.kind == k);
+    let mut kind = if requested(body_type::HTML) {
+        body_type::HTML
+    } else if requested(body_type::MIME) {
+        body_type::MIME
+    } else {
+        body_type::PLAIN
+    };
+    if kind == body_type::MIME
+        || (kind == body_type::HTML && render.ios)
+        || smime != Smime::None
+        || requested(body_type::MIME)
+    {
+        kind = body_type::MIME;
+    }
+    let html = m.html_bodies().find_map(|p| match &p.body {
+        PartType::Html(h) => Some(h.as_ref()),
+        _ => None,
+    });
+    if kind != body_type::MIME {
+        kind = if html.is_some() {
+            body_type::HTML
+        } else {
+            body_type::PLAIN
+        };
+    }
+    let plain = || {
+        m.body_text(0)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default()
+    };
+    let preview_len = render
+        .pref(kind)
+        .and_then(|p| p.preview)
+        .map(|n| (n as usize).min(MAX_PREVIEW))
+        .filter(|n| *n > 0);
+    let preview = preview_len.map(|n| truncate(&collapse_whitespace(&plain()), n).0.to_owned());
+
+    let el = if kind == body_type::MIME {
+        let raw = if smime == Smime::Encrypted {
+            // Z-Push sends only the headers of encrypted mail as the body.
+            header_block(&msg.raw)
+        } else {
+            &msg.raw
+        };
+        body(kind, raw, preview.as_deref(), smime == Smime::Encrypted)
+    } else {
+        let content = match html.filter(|_| kind == body_type::HTML) {
+            Some(h) => h.to_owned(),
+            None => plain(),
+        };
+        let pref = render.pref(kind).or_else(|| render.prefs.first());
+        text_body(kind, &content, pref, preview.as_deref())
+    };
+    (kind, el)
+}
+
+/// The `ApplicationData` of a server-side flag change: Read and Flag only.
+#[must_use]
+pub fn flag_change(flags: Flags) -> Element {
+    Element::new(asb_page_airsync(), rustsync_eas::codepage::air_sync::DATA)
+        .with(text(em::PAGE, em::READ, read(flags)))
+        .with(flag(flags))
+}
+
+const fn asb_page_airsync() -> u8 {
+    rustsync_eas::codepage::air_sync::PAGE
+}
+
+fn read(flags: Flags) -> &'static str {
+    if flags.has(Flags::SEEN) { "1" } else { "0" }
+}
+
+fn digit(kind: u8) -> &'static str {
+    match kind {
+        body_type::HTML => "2",
+        body_type::RTF => "3",
+        body_type::MIME => "4",
+        _ => "1",
+    }
+}
+
+/// `Flag` element; flag status 2 is active, 0 is cleared.
+fn flag(flags: Flags) -> Element {
+    let f = Element::new(em::PAGE, em::FLAG);
+    if flags.has(Flags::FLAGGED) {
+        f.with(text(em::PAGE, em::FLAG_STATUS, "2"))
+            .with(text(em::PAGE, em::FLAG_TYPE, "FollowUp"))
+    } else {
+        f.with(text(em::PAGE, em::FLAG_STATUS, "0"))
+    }
+}
+
+/// LastVerbExecuted: 1 reply to sender, 3 forward, 0 unknown.
+fn last_verb(flags: Flags) -> &'static str {
+    if flags.has(Flags::ANSWERED) {
+        "1"
+    } else if flags.has(Flags::FORWARDED) {
+        "3"
+    } else {
+        "0"
+    }
+}
+
+fn importance(m: &mail_parser::Message<'_>) -> &'static str {
+    if let Some(v) = m.header_raw("Importance") {
+        return match v.trim().to_ascii_lowercase().as_str() {
+            "high" => "2",
+            "low" => "0",
+            _ => "1",
+        };
+    }
+    if let Some(v) = m.header_raw("X-Priority") {
+        let digits: String = v.chars().filter(char::is_ascii_digit).collect();
+        return match digits.parse::<u32>() {
+            Ok(1 | 2) => "2",
+            Ok(4 | 5) => "0",
+            _ => "1",
+        };
+    }
+    "1"
+}
+
+/// Formats an address list as `"Name" <addr>, addr`, remembering the first
+/// display name in `first_name`.
+fn addresses(list: &Address<'_>, first_name: &mut Option<String>) -> String {
+    let mut out = String::new();
+    let mut push = |name: Option<&str>, addr: Option<&str>| {
+        let Some(addr) = addr.filter(|a| !a.is_empty()) else {
+            return;
+        };
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        match name.map(str::trim).filter(|n| !n.is_empty() && *n != addr) {
+            Some(n) => {
+                if first_name.is_none() {
+                    *first_name = Some(n.trim_matches('"').to_owned());
+                }
+                let n = n.trim_matches('"').replace('"', "'");
+                let _ = write!(out, "\"{n}\" <{addr}>");
+            }
+            None => out.push_str(addr),
+        }
+    };
+    match list {
+        Address::List(addrs) => {
+            for a in addrs {
+                push(a.name.as_deref(), a.address.as_deref());
+            }
+        }
+        Address::Group(groups) => {
+            for g in groups {
+                for a in &g.addresses {
+                    push(a.name.as_deref(), a.address.as_deref());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// ActiveSync date: `2026-11-29T17:00:00.000Z`.
+fn date(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%S.000Z")
+        .to_string()
+}
+
+/// The header block of a raw message (up to the first empty line).
+fn header_block(raw: &[u8]) -> &[u8] {
+    raw.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| &raw[..i + 4])
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|i| &raw[..i + 2])
+        })
+        .unwrap_or(raw)
+}
+
+/// Cuts `s` to at most `max` bytes on a character boundary.
+fn truncate(s: &str, max: usize) -> (&str, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A plain or HTML `Body`.
+fn text_body(
+    kind: u8,
+    content: &str,
+    pref: Option<&BodyPreference>,
+    preview: Option<&str>,
+) -> Element {
+    let limit = pref.and_then(|p| p.truncation).map(|t| t as usize);
+    let (cut, truncated) = limit.map_or((content, false), |l| truncate(content, l));
+    let mut b = Element::new(asb::PAGE, asb::BODY)
+        .with(text(asb::PAGE, asb::TYPE, digit(kind)))
+        .with(text(
+            asb::PAGE,
+            asb::ESTIMATED_DATA_SIZE,
+            &content.len().to_string(),
+        ))
+        .with(text(
+            asb::PAGE,
+            asb::TRUNCATED,
+            if truncated { "1" } else { "0" },
+        ));
+    if !(truncated && pref.is_some_and(|p| p.all_or_none)) {
+        b = b.with(text(asb::PAGE, asb::DATA, cut));
+    }
+    if let Some(p) = preview {
+        b = b.with(text(asb::PAGE, asb::PREVIEW, p));
+    }
+    b
+}
+
+/// A MIME `Body` with the message bytes as data.
+fn body(kind: u8, raw: &[u8], preview: Option<&str>, truncated: bool) -> Element {
+    // Z-Push writes MIME as an inline string. Bytes that are not UTF-8 (or
+    // contain NUL) cannot be an inline string, so they go as opaque data.
+    let data: Node = match std::str::from_utf8(raw) {
+        Ok(s) if !s.contains('\0') => Node::Text(s.to_owned()),
+        _ => Node::Opaque(raw.to_vec()),
+    };
+    let mut b = Element::new(asb::PAGE, asb::BODY)
+        .with(text(asb::PAGE, asb::TYPE, digit(kind)))
+        .with(text(
+            asb::PAGE,
+            asb::ESTIMATED_DATA_SIZE,
+            &raw.len().to_string(),
+        ))
+        .with(text(
+            asb::PAGE,
+            asb::TRUNCATED,
+            if truncated { "1" } else { "0" },
+        ))
+        .with(Element::new(asb::PAGE, asb::DATA).with(data));
+    if let Some(p) = preview {
+        b = b.with(text(asb::PAGE, asb::PREVIEW, p));
+    }
+    b
+}
+
+/// A text element. NUL bytes (which decoded headers or bodies can contain)
+/// cannot travel in a WBXML inline string, so they are dropped.
+fn text(page: u8, tag: u8, value: &str) -> Element {
+    if value.contains('\0') {
+        Element::new(page, tag).with(value.replace('\0', ""))
+    } else {
+        Element::new(page, tag).with(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use rustsync_eas::codepage::{air_sync_base as asb, email as em, email2 as em2};
+    use rustsync_wbxml::{Element, Node};
+
+    use super::{BodyPreference, Rendering, application_data, body_type};
+    use crate::imap::{Flags, RawMessage};
+
+    const ALT: &str = "From: \"Nuno Lu\" <nuno@example.org>\r\n\
+To: Ana <ana@example.org>, bob@example.org\r\n\
+Subject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?=\r\n\
+Date: Sun, 29 Nov 2026 17:00:00 +0100\r\n\
+X-Priority: 1\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=b\r\n\
+\r\n\
+--b\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Hello   there,\r\nsecond line\r\n\
+--b\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p>Hello there</p>\r\n\
+--b--\r\n";
+
+    fn raw(src: &str, flags: u8) -> RawMessage {
+        RawMessage {
+            uid: 7,
+            flags: Flags(flags),
+            internal_date: Some(0),
+            raw: src.as_bytes().to_vec(),
+        }
+    }
+
+    fn pref(kind: u8, truncation: Option<u32>) -> BodyPreference {
+        BodyPreference {
+            kind,
+            truncation,
+            ..BodyPreference::default()
+        }
+    }
+
+    fn get(e: &Element, page: u8, tag: u8) -> Option<String> {
+        e.child(page, tag).and_then(Element::text)
+    }
+
+    fn tags(e: &Element) -> Vec<(u8, u8)> {
+        e.elements().map(|c| (c.page, c.tag)).collect()
+    }
+
+    #[test]
+    fn headers_and_field_order() {
+        let prefs = [pref(body_type::HTML, Some(32_768))];
+        let d = application_data(
+            &raw(ALT, Flags::SEEN | Flags::FLAGGED),
+            Rendering {
+                prefs: &prefs,
+                ios: false,
+            },
+        );
+        assert_eq!(
+            get(&d, em::PAGE, em::FROM).as_deref(),
+            Some("\"Nuno Lu\" <nuno@example.org>")
+        );
+        assert_eq!(
+            get(&d, em::PAGE, em::TO).as_deref(),
+            Some("\"Ana\" <ana@example.org>, bob@example.org")
+        );
+        assert_eq!(get(&d, em::PAGE, em::DISPLAY_TO).as_deref(), Some("Ana"));
+        assert_eq!(get(&d, em::PAGE, em::SUBJECT).as_deref(), Some("Grüße"));
+        assert_eq!(
+            get(&d, em::PAGE, em::DATE_RECEIVED).as_deref(),
+            Some("2026-11-29T16:00:00.000Z")
+        );
+        assert_eq!(get(&d, em::PAGE, em::IMPORTANCE).as_deref(), Some("2"));
+        assert_eq!(get(&d, em::PAGE, em::READ).as_deref(), Some("1"));
+        let flag = d.child(em::PAGE, em::FLAG).unwrap();
+        assert_eq!(get(flag, em::PAGE, em::FLAG_STATUS).as_deref(), Some("2"));
+        assert_eq!(
+            tags(&d),
+            [
+                (em::PAGE, em::TO),
+                (em::PAGE, em::FROM),
+                (em::PAGE, em::SUBJECT),
+                (em::PAGE, em::THREAD_TOPIC),
+                (em::PAGE, em::DATE_RECEIVED),
+                (em::PAGE, em::DISPLAY_TO),
+                (em::PAGE, em::IMPORTANCE),
+                (em::PAGE, em::READ),
+                (em::PAGE, em::MESSAGE_CLASS),
+                (em::PAGE, em::INTERNET_CPID),
+                (asb::PAGE, asb::BODY),
+                (em::PAGE, em::CONTENT_CLASS),
+                (em::PAGE, em::FLAG),
+                (asb::PAGE, asb::NATIVE_BODY_TYPE),
+                (em2::PAGE, em2::LAST_VERB_EXECUTED),
+            ]
+        );
+    }
+
+    #[test]
+    fn html_preference_gives_html_and_truncates() {
+        let prefs = [pref(body_type::HTML, Some(10))];
+        let d = application_data(
+            &raw(ALT, 0),
+            Rendering {
+                prefs: &prefs,
+                ios: false,
+            },
+        );
+        let b = d.child(asb::PAGE, asb::BODY).unwrap();
+        assert_eq!(get(b, asb::PAGE, asb::TYPE).as_deref(), Some("2"));
+        assert_eq!(get(b, asb::PAGE, asb::TRUNCATED).as_deref(), Some("1"));
+        assert_eq!(get(b, asb::PAGE, asb::DATA).as_deref(), Some("<p>Hello t"));
+    }
+
+    #[test]
+    fn ios_gets_mime_untruncated() {
+        let prefs = [pref(body_type::HTML, Some(10))];
+        let d = application_data(
+            &raw(ALT, 0),
+            Rendering {
+                prefs: &prefs,
+                ios: true,
+            },
+        );
+        let b = d.child(asb::PAGE, asb::BODY).unwrap();
+        assert_eq!(get(b, asb::PAGE, asb::TYPE).as_deref(), Some("4"));
+        assert_eq!(get(b, asb::PAGE, asb::TRUNCATED).as_deref(), Some("0"));
+        assert_eq!(get(b, asb::PAGE, asb::DATA).as_deref(), Some(ALT));
+        assert_eq!(
+            get(&d, asb::PAGE, asb::NATIVE_BODY_TYPE).as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn plain_preference_with_preview_and_all_or_none() {
+        let prefs = [BodyPreference {
+            kind: body_type::PLAIN,
+            truncation: Some(5),
+            all_or_none: true,
+            preview: Some(11),
+        }];
+        let plain_only = "Subject: hi\r\n\r\nHello   there, world\r\n";
+        let d = application_data(
+            &raw(plain_only, 0),
+            Rendering {
+                prefs: &prefs,
+                ios: false,
+            },
+        );
+        let b = d.child(asb::PAGE, asb::BODY).unwrap();
+        assert_eq!(get(b, asb::PAGE, asb::TYPE).as_deref(), Some("1"));
+        assert_eq!(get(b, asb::PAGE, asb::TRUNCATED).as_deref(), Some("1"));
+        assert!(
+            b.child(asb::PAGE, asb::DATA).is_none(),
+            "AllOrNone sends no data"
+        );
+        assert_eq!(
+            get(b, asb::PAGE, asb::PREVIEW).as_deref(),
+            Some("Hello there")
+        );
+    }
+
+    #[test]
+    fn non_utf8_mime_is_opaque_and_garbage_is_survivable() {
+        let latin1 = b"Subject: x\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\nGr\xfc\xdfe\r\n";
+        let msg = RawMessage {
+            uid: 1,
+            flags: Flags(0),
+            internal_date: Some(0),
+            raw: latin1.to_vec(),
+        };
+        let prefs = [pref(body_type::MIME, None)];
+        let d = application_data(
+            &msg,
+            Rendering {
+                prefs: &prefs,
+                ios: false,
+            },
+        );
+        let data = d
+            .child(asb::PAGE, asb::BODY)
+            .unwrap()
+            .child(asb::PAGE, asb::DATA)
+            .unwrap();
+        assert!(matches!(data.children.first(), Some(Node::Opaque(_))));
+
+        for junk in [
+            &b""[..],
+            b"\0\0\0",
+            b"From:\r\n\r\n",
+            b"Content-Type: multipart/mixed; boundary=\r\n\r\n--",
+        ] {
+            let msg = RawMessage {
+                uid: 1,
+                flags: Flags(0),
+                internal_date: None,
+                raw: junk.to_vec(),
+            };
+            let d = application_data(
+                &msg,
+                Rendering {
+                    prefs: &[],
+                    ios: true,
+                },
+            );
+            rustsync_wbxml::encode(&d).unwrap();
+        }
+    }
+}

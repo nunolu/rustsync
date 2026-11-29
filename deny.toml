@@ -4,6 +4,12 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # chrono is unmaintained (no known vulnerability). async-imap, our IMAP
+    # client, depends on it in every release, so it cannot be dropped yet.
+    # Revisit when async-imap moves to jiff or time.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, required by async-imap" },
+]
 
 [licenses]
 version = 2

@@ -58,3 +58,5 @@ jobs:
         working-directory: fuzz
       - run: cargo fuzz run query_parse -- -max_total_time=60
         working-directory: fuzz
+      - run: cargo fuzz run mail_convert -- -max_total_time=60
+        working-directory: fuzz

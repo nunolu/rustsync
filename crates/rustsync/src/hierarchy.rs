@@ -96,31 +96,48 @@ fn role(mb: &Mailbox) -> Option<u8> {
     }
 }
 
+/// Picks at most one mailbox per special folder type: the first by name
+/// wins, preferring server special-use flags over name guesses.
+fn special_folders<'a>(
+    mailboxes: impl Iterator<Item = &'a Mailbox> + Clone,
+) -> HashMap<u8, &'a str> {
+    let mut taken = HashMap::new();
+    let flagged = mailboxes.clone().filter(|m| m.special.is_some());
+    let guessed = mailboxes.filter(|m| m.special.is_none());
+    for mb in flagged.chain(guessed) {
+        if let Some(kind) = role(mb) {
+            taken.entry(kind).or_insert(mb.name.as_str());
+        }
+    }
+    taken
+}
+
+/// The mailbox deleted messages go to, if there is one.
+#[must_use]
+pub fn trash(mailboxes: &[Mailbox]) -> Option<&str> {
+    let mut sorted: Vec<&Mailbox> = mailboxes.iter().filter(|m| m.selectable).collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    special_folders(sorted.into_iter())
+        .get(&folder_type::TRASH)
+        .copied()
+}
+
 /// Builds the device's folder list from IMAP mailboxes.
 ///
 /// `ids` maps each mailbox name to its stable server id. Non-selectable
 /// mailboxes are skipped; their children are attached to the root.
 #[must_use]
-pub fn build(mailboxes: &[Mailbox], ids: &HashMap<String, u64>) -> Vec<Folder> {
+pub fn build<S: std::hash::BuildHasher>(
+    mailboxes: &[Mailbox],
+    ids: &HashMap<String, u64, S>,
+) -> Vec<Folder> {
     let selectable: BTreeMap<&str, &Mailbox> = mailboxes
         .iter()
         .filter(|m| m.selectable && ids.contains_key(&m.name))
         .map(|m| (m.name.as_str(), m))
         .collect();
 
-    // At most one folder per special type: the first by name wins,
-    // preferring server special-use flags over name guesses.
-    let mut taken: HashMap<u8, &str> = HashMap::new();
-    let mut flagged: Vec<&&Mailbox> = selectable
-        .values()
-        .filter(|m| m.special.is_some())
-        .collect();
-    flagged.extend(selectable.values().filter(|m| m.special.is_none()));
-    for mb in flagged {
-        if let Some(kind) = role(mb) {
-            taken.entry(kind).or_insert(mb.name.as_str());
-        }
-    }
+    let taken = special_folders(selectable.values().copied());
 
     selectable
         .values()
@@ -257,6 +274,7 @@ mod tests {
         assert_eq!(by("Drafts").kind, t::DRAFTS);
         assert_eq!(by("Trash").kind, t::TRASH);
         assert_eq!(by("Junk").kind, t::USER_MAIL);
+        assert_eq!(super::trash(&ispconfig()), Some("Trash"));
         assert_eq!(by("Projects.2026").parent_id, by("Projects").server_id);
         assert_eq!(by("Projects.2026").display_name, "2026");
         assert_eq!(by("Projects").parent_id, ROOT);

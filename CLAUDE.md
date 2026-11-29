@@ -39,7 +39,7 @@ never require changes to ISPConfig, Dovecot or Postfix.
 
 - `crates/wbxml`: WBXML 1.3 codec, ActiveSync subset only, code-page agnostic.
 - `crates/eas`: protocol model: code pages (generated), versions, commands, query parsing.
-- `crates/rustsync`: the server binary.
+- `crates/rustsync`: the server, as a library (for tests and fuzz targets) plus `main.rs`.
 - `fuzz/`: cargo-fuzz targets (separate workspace, nightly toolchain).
 - `docs/`: plan, reference pin, architecture notes.
 - `tools/gen_codepages.py`: regenerates `crates/eas/src/codepage.rs` from Z-Push 2.7.7.
@@ -55,6 +55,7 @@ RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps
 cargo deny check                      # licences and advisories
 cd fuzz && cargo +nightly fuzz run wbxml_decode -- -max_total_time=60
 cd fuzz && cargo +nightly fuzz run query_parse -- -max_total_time=60
+cd fuzz && cargo +nightly fuzz run mail_convert -- -max_total_time=60
 ```
 
 CI runs all of these. A change is done only when they all pass.

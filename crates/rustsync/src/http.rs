@@ -341,7 +341,7 @@ mod tests {
 
     use super::{ACTIVESYNC_PATH, AppState, router};
     use crate::auth::{AuthFuture, AuthResult, Authenticator};
-    use crate::imap::{MailFuture, MailStore, Mailbox};
+    use crate::imap::fake::FakeMail;
     use crate::state::StateStore;
 
     struct OnePassword;
@@ -359,27 +359,11 @@ mod tests {
         }
     }
 
-    /// A mail store with only an Inbox.
-    struct InboxOnly;
-
-    impl MailStore for InboxOnly {
-        fn mailboxes<'a>(&'a self, _: &'a str, _: &'a str) -> MailFuture<'a, Vec<Mailbox>> {
-            Box::pin(async {
-                Ok(vec![Mailbox {
-                    name: "INBOX".into(),
-                    delimiter: Some('.'),
-                    special: None,
-                    selectable: true,
-                }])
-            })
-        }
-    }
-
     fn app() -> axum::Router {
         router(AppState {
             auth: Arc::new(OnePassword),
             state: StateStore::in_memory().unwrap(),
-            mail: Arc::new(InboxOnly),
+            mail: Arc::new(FakeMail::with_mailboxes(&[("INBOX", None)])),
         })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
     }
@@ -549,7 +533,7 @@ mod tests {
             "FolderSync with SyncKey 0 announces versions"
         );
         let resp = call(post(
-            "Cmd=Sync&DeviceId=abc&DeviceType=iPhone",
+            "Cmd=GetItemEstimate&DeviceId=abc&DeviceType=iPhone",
             Some(&key),
             Vec::new(),
         ))

@@ -12,6 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 rustsync-eas = { path = "../crates/eas" }
 rustsync-wbxml = { path = "../crates/wbxml" }
+rustsync = { path = "../crates/rustsync" }
 
 [[bin]]
 name = "wbxml_decode"
@@ -23,6 +24,13 @@ bench = false
 [[bin]]
 name = "query_parse"
 path = "fuzz_targets/query_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mail_convert"
+path = "fuzz_targets/mail_convert.rs"
 test = false
 doc = false
 bench = false

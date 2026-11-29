@@ -18,6 +18,7 @@ use rustsync_wbxml::Element;
 
 use super::{Backends, Context, HandlerError, Reply};
 use crate::hierarchy::{self, Folder};
+use crate::imap;
 
 /// FolderSync `Status` values (MS-ASCMD 2.2.3.177.5).
 mod status {
@@ -74,7 +75,7 @@ pub async fn handle(
     };
 
     let creds = &ctx.credentials;
-    let mailboxes = match backends.mail.mailboxes(&creds.user, &creds.password).await {
+    let mailboxes = match imap::list_for(backends.mail, &creds.user, &creds.password).await {
         Ok(m) => m,
         Err(e) => {
             tracing::error!(user = %ctx.device.user, "listing mailboxes: {e}");
@@ -139,26 +140,15 @@ fn text(tag: u8, value: &str) -> Element {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use std::sync::Mutex;
-
     use rustsync_eas::Command;
     use rustsync_eas::codepage::folder_hierarchy as fh;
     use rustsync_wbxml::Element;
 
     use super::handle;
     use crate::handlers::{Backends, Reply, test_context};
-    use crate::imap::{ImapError, MailFuture, MailStore, Mailbox, SpecialUse};
+    use crate::imap::fake::FakeMail;
+    use crate::imap::{Mailbox, SpecialUse};
     use crate::state::StateStore;
-
-    /// A mail store whose mailbox list the test can change.
-    struct FakeMail(Mutex<Option<Vec<Mailbox>>>);
-
-    impl MailStore for FakeMail {
-        fn mailboxes<'a>(&'a self, _: &'a str, _: &'a str) -> MailFuture<'a, Vec<Mailbox>> {
-            let list = self.0.lock().unwrap().clone();
-            Box::pin(async move { list.ok_or(ImapError::Timeout) })
-        }
-    }
 
     fn mb(name: &str, special: Option<SpecialUse>) -> Mailbox {
         Mailbox {
@@ -167,6 +157,12 @@ mod tests {
             special,
             selectable: true,
         }
+    }
+
+    fn fake(list: Vec<Mailbox>) -> FakeMail {
+        let mail = FakeMail::default();
+        mail.server().mailboxes = list;
+        mail
     }
 
     fn request(key: &str) -> Element {
@@ -235,12 +231,12 @@ mod tests {
     #[tokio::test]
     async fn initial_sync_then_incremental() {
         let state = StateStore::in_memory().unwrap();
-        let mail = FakeMail(Mutex::new(Some(vec![
+        let mail = fake(vec![
             mb("INBOX", None),
             mb("Sent", Some(SpecialUse::Sent)),
             mb("Work", None),
             mb("Work.Clients", None),
-        ])));
+        ]);
 
         let r = run(&state, &mail, Some(request("0"))).await;
         assert_eq!(
@@ -279,12 +275,12 @@ mod tests {
         assert_eq!(changes(&r.doc), []);
 
         // A folder was deleted and one created.
-        *mail.0.lock().unwrap() = Some(vec![
+        mail.server().mailboxes = vec![
             mb("INBOX", None),
             mb("Sent", Some(SpecialUse::Sent)),
             mb("Work", None),
             mb("Receipts", None),
-        ]);
+        ];
         let r = run(&state, &mail, Some(request("1"))).await;
         assert_eq!(r.key.as_deref(), Some("2"));
         let ch = changes(&r.doc);
@@ -305,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_key_and_malformed_request() {
         let state = StateStore::in_memory().unwrap();
-        let mail = FakeMail(Mutex::new(Some(vec![mb("INBOX", None)])));
+        let mail = fake(vec![mb("INBOX", None)]);
         for key in ["7", "abc", ""] {
             let r = run(&state, &mail, Some(request(key))).await;
             assert_eq!((r.status.as_str(), r.key), ("9", None), "key {key:?}");
@@ -319,7 +315,8 @@ mod tests {
     #[tokio::test]
     async fn imap_failure_is_server_error() {
         let state = StateStore::in_memory().unwrap();
-        let mail = FakeMail(Mutex::new(None));
+        let mail = fake(Vec::new());
+        mail.server().down = true;
         let r = run(&state, &mail, Some(request("0"))).await;
         assert_eq!((r.status.as_str(), r.headers), ("6", true));
     }

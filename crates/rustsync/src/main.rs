@@ -1,12 +1,4 @@
-//! rustsync: a native Exchange ActiveSync gateway.
-
-mod auth;
-mod config;
-mod handlers;
-mod hierarchy;
-mod http;
-mod imap;
-mod state;
+//! rustsync: a native Exchange ActiveSync gateway (the server binary).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -15,11 +7,11 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use crate::auth::ImapAuthenticator;
-use crate::config::Config;
-use crate::http::{AppState, router};
-use crate::imap::ImapConnector;
-use crate::state::StateStore;
+use rustsync::auth::ImapAuthenticator;
+use rustsync::config::Config;
+use rustsync::http::{AppState, router};
+use rustsync::imap::ImapConnector;
+use rustsync::state::StateStore;
 
 const USAGE: &str = "usage: rustsync [--config <path>] | --version";
 const DEFAULT_CONFIG: &str = "/etc/rustsync/rustsync.toml";

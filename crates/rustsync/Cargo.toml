@@ -12,8 +12,10 @@ publish = false
 async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"] }
 axum = "0.8"
 base64 = "0.23.1"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.3"
+mail-parser = { version = "0.11.9", default-features = false, features = ["full_encoding"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustls-native-certs = "0.8.5"
 rustsync-eas = { path = "../eas" }

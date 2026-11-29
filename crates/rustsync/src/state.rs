@@ -3,18 +3,20 @@
 //! Holds what Z-Push 2.7.7 keeps in its device manager and state machine:
 //! known devices, their provisioning policy key and device information.
 //! the folder hierarchy last sent to each device (FolderSync), and stable
-//! folder ids. Item sync state is added with Sync.
+//! folder ids, and the item state of each synced collection (Sync).
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::hierarchy::Folder;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE device (
@@ -45,6 +47,17 @@ CREATE TABLE hierarchy (
     sync_key  INTEGER NOT NULL,
     folders   TEXT NOT NULL,
     PRIMARY KEY (user, device_id, sync_key)
+) STRICT;
+";
+
+const SCHEMA_V3: &str = "
+CREATE TABLE collection (
+    user          TEXT NOT NULL,
+    device_id     TEXT NOT NULL,
+    collection_id TEXT NOT NULL,
+    sync_key      INTEGER NOT NULL,
+    state         TEXT NOT NULL,
+    PRIMARY KEY (user, device_id, collection_id, sync_key)
 ) STRICT;
 ";
 
@@ -140,6 +153,9 @@ impl StateStore {
         }
         if version < 2 {
             conn.execute_batch(SCHEMA_V2)?;
+        }
+        if version < 3 {
+            conn.execute_batch(SCHEMA_V3)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
@@ -349,6 +365,101 @@ impl StateStore {
         .await
     }
 
+    /// Returns the IMAP mailbox name behind a folder id of the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn mailbox_name(
+        &self,
+        user: &str,
+        folder_id: &str,
+    ) -> Result<Option<String>, StateError> {
+        let Ok(id) = folder_id.parse::<i64>() else {
+            return Ok(None);
+        };
+        let user = user.to_owned();
+        self.with(move |c| {
+            c.query_row(
+                "SELECT imap_name FROM folder_id WHERE user = ?1 AND id = ?2",
+                params![user, id],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .await
+    }
+
+    /// Returns a collection's state stored under `sync_key`. As with the
+    /// hierarchy, the current and the previous key are kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure or a corrupt snapshot.
+    pub async fn collection<T: DeserializeOwned + Send + 'static>(
+        &self,
+        key: &DeviceKey,
+        collection_id: &str,
+        sync_key: u64,
+    ) -> Result<Option<T>, StateError> {
+        let (user, id, coll) = (
+            key.user.clone(),
+            key.device_id.clone(),
+            collection_id.to_owned(),
+        );
+        let sync_key = sync_key.cast_signed();
+        let json = self
+            .with(move |c| {
+                c.query_row(
+                    "SELECT state FROM collection WHERE user = ?1 AND device_id = ?2
+                     AND collection_id = ?3 AND sync_key = ?4",
+                    params![user, id, coll, sync_key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .await?;
+        json.map(|j| serde_json::from_str(&j).map_err(StateError::Corrupt))
+            .transpose()
+    }
+
+    /// Stores a collection's state under `sync_key`, dropping keys older
+    /// than `sync_key - 1`. Key 1 starts a new chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn set_collection<T: Serialize>(
+        &self,
+        key: &DeviceKey,
+        collection_id: &str,
+        sync_key: u64,
+        state: &T,
+    ) -> Result<(), StateError> {
+        let json = serde_json::to_string(state).map_err(StateError::Corrupt)?;
+        let (user, id, coll) = (
+            key.user.clone(),
+            key.device_id.clone(),
+            collection_id.to_owned(),
+        );
+        let sync_key = sync_key.cast_signed();
+        self.with(move |c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM collection WHERE user = ?1 AND device_id = ?2 AND collection_id = ?3
+                 AND (sync_key + 1 < ?4 OR ?4 = 1)",
+                params![user, id, coll, sync_key],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO collection (user, device_id, collection_id, sync_key, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![user, id, coll, sync_key, json],
+            )?;
+            tx.commit()
+        })
+        .await
+    }
+
     /// Reads device information (for tests; admin tooling later).
     #[cfg(test)]
     ///
@@ -457,6 +568,51 @@ mod tests {
         s.set_hierarchy(&key(), 1, &[]).await.unwrap();
         assert!(s.hierarchy(&key(), 3).await.unwrap().is_none());
         assert_eq!(s.hierarchy(&key(), 1).await.unwrap(), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn stores_collection_state_and_resolves_mailboxes() {
+        let s = StateStore::in_memory().unwrap();
+        let ids = s
+            .folder_ids("nuno@example.org", vec!["INBOX".into()])
+            .await
+            .unwrap();
+        let inbox = ids["INBOX"].to_string();
+        assert_eq!(
+            s.mailbox_name("nuno@example.org", &inbox)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("INBOX")
+        );
+        assert_eq!(
+            s.mailbox_name("other@example.org", &inbox).await.unwrap(),
+            None
+        );
+        assert_eq!(s.mailbox_name("nuno@example.org", "x").await.unwrap(), None);
+
+        for k in 1..=3u64 {
+            s.set_collection(&key(), &inbox, k, &vec![k]).await.unwrap();
+        }
+        assert_eq!(
+            s.collection::<Vec<u64>>(&key(), &inbox, 1).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            s.collection(&key(), &inbox, 2).await.unwrap(),
+            Some(vec![2u64])
+        );
+        assert_eq!(
+            s.collection::<Vec<u64>>(&key(), "9", 3).await.unwrap(),
+            None
+        );
+        s.set_collection(&key(), &inbox, 1, &Vec::<u64>::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.collection::<Vec<u64>>(&key(), &inbox, 3).await.unwrap(),
+            None
+        );
     }
 
     #[test]

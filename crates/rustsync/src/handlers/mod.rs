@@ -2,6 +2,7 @@
 
 pub mod foldersync;
 pub mod provision;
+pub mod sync;
 
 use std::fmt;
 
@@ -45,10 +46,8 @@ pub struct Context {
     /// The verified login.
     pub credentials: Credentials,
     /// Device type, e.g. `iPhone`.
-    #[expect(dead_code, reason = "used by the FolderSync and Sync handlers")]
     pub device_type: String,
     /// Negotiated protocol version.
-    #[expect(dead_code, reason = "used by the FolderSync and Sync handlers")]
     pub version: ProtocolVersion,
     /// The command being handled.
     pub command: Command,
@@ -70,7 +69,6 @@ pub enum Reply {
 #[derive(Debug)]
 pub enum HandlerError {
     /// The request body is missing or malformed (HTTP 400).
-    #[expect(dead_code, reason = "used by the Sync handler")]
     BadRequest(&'static str),
     /// State storage failed (HTTP 500).
     State(StateError),
@@ -106,12 +104,14 @@ pub async fn dispatch(
             .await
             .map(Reply::Wbxml),
         Command::FolderSync => foldersync::handle(ctx, backends, body).await,
+        Command::Sync => sync::handle(ctx, backends, body).await,
         _ => Ok(Reply::NotImplemented),
     }
 }
 
 /// A context for handler tests.
 #[cfg(test)]
+#[must_use]
 pub fn test_context(command: Command) -> Context {
     Context {
         device: DeviceKey {

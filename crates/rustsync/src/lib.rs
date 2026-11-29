@@ -1,0 +1,13 @@
+//! rustsync: a native Exchange ActiveSync gateway.
+//!
+//! The library holds the whole server so that tests and fuzz targets can
+//! reach it; `main.rs` only reads the configuration and starts it.
+
+pub mod auth;
+pub mod config;
+pub mod handlers;
+pub mod hierarchy;
+pub mod http;
+pub mod imap;
+pub mod mail;
+pub mod state;
