@@ -12,12 +12,14 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    MoveItems, GetItemEstimate; SendMail, SmartReply and SmartForward through Postfix
    submission (587, STARTTLS, the user's own SMTP AUTH), with Save in Sent and ClientId
    de-duplication. Email is feature-complete for day one; next is phase 4.
-4. **Push** *(in progress)*: Ping on IMAP IDLE, heartbeat, loop detection. Benchmark against Z-Push.
+4. **Push** *(done)*: Ping on IMAP IDLE, heartbeat, loop detection. Benchmark against Z-Push.
    Done: auth cache (PR #9); Ping on IMAP NOTIFY (one IDLE connection per waiting device
    watching all its folders; STATUS polling where NOTIFY is missing), heartbeat bounds,
    saved Ping parameters, newer Ping ends the older one, SIGTERM ends waiting Pings (PR #10);
    long-poll Sync (Wait, HeartbeatInterval), empty and Partial Sync from the cached request;
-   loop detection (broken-message skipping, Ping/Sync/FolderSync process loops).
+   loop detection (broken-message skipping, Ping/Sync/FolderSync process loops) (PR #11);
+   benchmark against Z-Push 2.7.7 ([benchmark.md](benchmark.md)): about a tenth of the
+   memory per waiting device, no CPU while waiting, new mail in 0.5 s instead of up to 30 s.
 5. **Contacts and calendar**: CardDAV and CalDAV sync, recurrence, time zones,
    MeetingResponse.
 6. **Extras**: Search, Settings, Find (16.1).
