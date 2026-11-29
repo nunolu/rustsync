@@ -69,7 +69,7 @@ async fn activesync(
                     "authentication failed for user={user:?} peer={peer} forwarded_for={forwarded}"
                 );
             }
-            return resp;
+            return *resp;
         }
     };
 
@@ -140,13 +140,14 @@ fn header_version(headers: &HeaderMap) -> Option<ProtocolVersion> {
 }
 
 /// Returns the authenticated user name, or the response to send.
-async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<String, Box<Response>> {
     let challenge = || {
         (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, REALM)],
         )
             .into_response()
+            .into()
     };
     let (user, password) = basic_credentials(headers).ok_or_else(challenge)?;
     match state.auth.verify(&user, &password).await {
@@ -154,7 +155,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<String, R
         Ok(AuthResult::Rejected) => Err(challenge()),
         Err(e) => {
             tracing::error!("authentication backend error: {e}");
-            Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+            Err(StatusCode::SERVICE_UNAVAILABLE.into_response().into())
         }
     }
 }
