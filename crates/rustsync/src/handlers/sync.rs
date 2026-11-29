@@ -32,9 +32,10 @@
 //! Unlike Z-Push, the cached request also keeps its heartbeat, so an empty
 //! Sync long-polls again, as MS-ASCMD describes for Exchange.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
+use rustsync_eas::Command;
 use rustsync_eas::codepage::{air_sync as s, air_sync_base as asb, email as em};
 use rustsync_wbxml::{Element, Node};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use super::{Backends, Context, HandlerError, Reply};
 use crate::hierarchy;
 use crate::imap::{Flags, FolderState, ImapError, MailSession, Mailbox, MailboxStat};
+use crate::loopdetect::Window as LoopWindow;
 use crate::mail::{self, BodyPreference, Rendering};
 use crate::push::{self, Outcome, Watched};
 
@@ -96,6 +98,10 @@ pub struct CollectionState {
     /// mailbox that still has this stat.
     #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
     pub stat: Option<MailboxStat>,
+    /// Items loop detection skipped: the device never got them, so their
+    /// flag changes are not sent either.
+    #[serde(rename = "b", default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub broken: BTreeSet<u32>,
 }
 
 /// A command the device sends inside a collection.
@@ -248,12 +254,21 @@ pub async fn handle(
         budget: request.global_window.unwrap_or(usize::MAX),
     };
     let mut out = el(s::COLLECTIONS);
+    let mut statuses = Vec::new();
     for c in &request.collections {
-        out = out.with(run.collection(c).await?);
+        let reply = run.collection(c).await?;
+        if let Some(code) = reply.child(s::PAGE, s::STATUS).and_then(Element::text) {
+            statuses.push((c.collection_id.clone(), code));
+        }
+        out = out.with(reply);
     }
     if let Some(session) = run.session.take() {
         let _ = session.logout().await;
     }
+    backends
+        .push
+        .loops
+        .record(&ctx.device, Command::Sync, statuses);
     Ok(Reply::Wbxml(el(s::SYNC).with(out)))
 }
 
@@ -396,6 +411,7 @@ impl Run<'_> {
         };
 
         if req.sync_key == "0" {
+            self.backends.push.loops.restart(device, &req.collection_id);
             let fresh = CollectionState {
                 options: req.options.clone().unwrap_or_default(),
                 ..CollectionState::default()
@@ -422,7 +438,7 @@ impl Run<'_> {
         if let Some(o) = &req.options {
             st.options = o.clone();
         }
-        match self.sync(req, &mailbox, &mut st).await {
+        match self.sync(req, key, &mailbox, &mut st).await {
             Ok(Synced::Done {
                 responses,
                 commands,
@@ -459,10 +475,27 @@ impl Run<'_> {
         }
     }
 
+    /// The number of changes to send, after loop detection had its say.
+    fn window(&self, req: &CollectionRequest, key: u64, total: usize) -> usize {
+        let window = match req.window_size {
+            None => DEFAULT_WINDOW,
+            Some(0) => MAX_WINDOW,
+            Some(n) => n.min(MAX_WINDOW),
+        }
+        .min(self.budget);
+        let loops = &self.backends.push.loops;
+        match loops.detect(&self.ctx.device, &req.collection_id, key, window, total) {
+            LoopWindow::Normal => window,
+            LoopWindow::Limit(n) => window.min(n),
+            LoopWindow::OneByOne { skipping } => window.min(1 + usize::from(skipping)),
+        }
+    }
+
     /// Applies device commands and collects server changes into `st`.
     async fn sync(
         &mut self,
         req: &CollectionRequest,
+        key: u64,
         mailbox: &str,
         st: &mut CollectionState,
     ) -> Result<Synced, ImapError> {
@@ -503,32 +536,45 @@ impl Run<'_> {
                 adds,
             } = pending(st, &fs);
 
-            let window = match req.window_size {
-                None => DEFAULT_WINDOW,
-                Some(0) => MAX_WINDOW,
-                Some(n) => n.min(MAX_WINDOW),
-            }
-            .min(self.budget);
             let total = deletes.len() + changes.len() + adds.len();
+            let window = self.window(req, key, total);
+            let loops = &self.backends.push.loops;
+            let (device, id) = (&self.ctx.device, req.collection_id.as_str());
             more = total > window;
             let mut left = window;
 
             for (uid, soft) in deletes.into_iter().take(left) {
                 st.items.remove(&uid);
+                st.broken.remove(&uid);
                 let tag = if soft { s::SOFT_DELETE } else { s::DELETE };
                 commands.push(el(tag).with(text(s::SERVER_ID, &uid.to_string())));
                 left -= 1;
             }
             for (uid, now) in changes.into_iter().take(left) {
                 st.items.insert(uid, now);
+                left -= 1;
+                if loops.skip_item(device, id, uid) {
+                    continue;
+                }
                 commands.push(
                     el(s::CHANGE)
                         .with(text(s::SERVER_ID, &uid.to_string()))
                         .with(mail::flag_change(now)),
                 );
-                left -= 1;
             }
-            let wanted: Vec<u32> = adds.into_iter().take(left).collect();
+            let mut wanted: Vec<u32> = adds.into_iter().take(left).collect();
+            let offered = wanted.len();
+            wanted.retain(|uid| {
+                if !loops.skip_item(device, id, *uid) {
+                    return true;
+                }
+                // Marked as on the device so it is not offered again.
+                st.items
+                    .insert(*uid, fs.window.get(uid).copied().unwrap_or_default());
+                st.broken.insert(*uid);
+                false
+            });
+            let skipped = offered - wanted.len();
             let mut fetched = self.session().await?.fetch(mailbox, &wanted).await?;
             // Newest first, as selected.
             fetched.sort_by_key(|m| std::cmp::Reverse(m.uid));
@@ -540,7 +586,9 @@ impl Run<'_> {
                         .with(mail::application_data(msg, render)),
                 );
             }
-            self.budget = self.budget.saturating_sub(window - left + fetched.len());
+            self.budget = self
+                .budget
+                .saturating_sub(window - left + skipped + fetched.len());
             if !more {
                 st.stat = fs.stat;
             }
@@ -675,7 +723,9 @@ pub(crate) fn pending(st: &CollectionState, fs: &FolderState) -> Pending {
     for (uid, flags) in &st.items {
         match fs.window.get(uid) {
             None => deletes.push((*uid, fs.all.contains(uid))),
-            Some(now) if now.0 & SYNCED_FLAGS != flags.0 & SYNCED_FLAGS => {
+            Some(now)
+                if now.0 & SYNCED_FLAGS != flags.0 & SYNCED_FLAGS && !st.broken.contains(uid) =>
+            {
                 changes.push((*uid, *now));
             }
             Some(_) => {}
@@ -1339,5 +1389,46 @@ mod tests {
             .filter_map(|c| c.child(s::PAGE, s::COLLECTION_ID).and_then(Element::text))
             .collect();
         assert_eq!(ids, [env.inbox.clone(), trash]);
+    }
+
+    #[tokio::test]
+    async fn repeated_key_finds_and_skips_the_broken_message() {
+        let env = env().await;
+        let a = env.mail.server().append("INBOX", now(), 0, &message("a"));
+        let b = env.mail.server().append("INBOX", now(), 0, &message("b"));
+        let broken = env
+            .mail
+            .server()
+            .append("INBOX", now(), 0, &message("broken"));
+        let win = || vec![t(s::WINDOW_SIZE, "10")];
+        run(&env, "0", win()).await;
+        let r = run(&env, "1", win()).await;
+        assert_eq!(r.commands.len(), 3);
+        // The device fails on the batch and asks with key 1 again: one by one.
+        let r = run(&env, "1", win()).await;
+        assert_eq!(ids(&r.commands, s::ADD), [broken.to_string()]);
+        assert!(r.more);
+        let r = run(&env, "1", win()).await;
+        assert_eq!(ids(&r.commands, s::ADD), [broken.to_string()]);
+        // Third time on the same item: it is skipped, the next one is sent.
+        let r = run(&env, "1", win()).await;
+        assert_eq!(ids(&r.commands, s::ADD), [b.to_string()]);
+        // The device moves on; the rest comes normally.
+        let r = run(&env, &r.key, win()).await;
+        assert_eq!(ids(&r.commands, s::ADD), [a.to_string()]);
+        let r = run(&env, &r.key, win()).await;
+        assert_eq!(r.commands.len(), 0);
+        // A flag change on the skipped message is not sent either.
+        env.mail
+            .server()
+            .folders
+            .get_mut("INBOX")
+            .unwrap()
+            .messages
+            .get_mut(&broken)
+            .unwrap()
+            .flags = Flags(Flags::SEEN);
+        let r = run(&env, &r.key, win()).await;
+        assert_eq!(r.commands.len(), 0);
     }
 }

@@ -28,6 +28,7 @@ use crate::config::PushConfig;
 use crate::handlers::sync::{CollectionState, cutoff, pending};
 use crate::handlers::{Backends, Context, HandlerError};
 use crate::imap::{ImapError, MailSession, MailWatch, MailboxStat, WatchEvent};
+use crate::loopdetect::LoopDetector;
 use crate::state::DeviceKey;
 
 /// Longest pause between reconnect attempts after the IMAP connection broke.
@@ -38,6 +39,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub struct Push {
     /// Heartbeat and folder limits.
     pub config: PushConfig,
+    /// Loop detection (in memory, per device).
+    pub loops: LoopDetector,
     waiting: Mutex<HashMap<DeviceKey, (u64, Arc<Notify>)>>,
     next_id: AtomicU64,
     shutting_down: AtomicBool,
@@ -49,6 +52,7 @@ impl Push {
     pub fn new(config: PushConfig) -> Self {
         Self {
             config,
+            loops: LoopDetector::new(),
             waiting: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),

@@ -21,11 +21,13 @@
 
 use std::time::Duration;
 
+use rustsync_eas::Command;
 use rustsync_eas::codepage::ping as p;
 use rustsync_wbxml::Element;
 use serde::{Deserialize, Serialize};
 
 use super::{Backends, Context, HandlerError, Reply};
+use crate::loopdetect::HIERARCHY;
 use crate::push::{self, Outcome, Watched};
 
 /// Ping `Status` values (MS-ASCMD 2.2.3.177.11).
@@ -155,6 +157,16 @@ pub async fn handle(
         }
     }
 
+    // Ported from Z-Push 2.7.7 ping.php / DeviceManager::IsHierarchySyncRequired.
+    if backends.push.loops.hierarchy_sync_advised(&ctx.device) {
+        backends.push.loops.record(
+            &ctx.device,
+            Command::Ping,
+            vec![(HIERARCHY.into(), status::FOLDER_SYNC_REQUIRED.into())],
+        );
+        return Ok(only(status::FOLDER_SYNC_REQUIRED));
+    }
+
     let registration = backends.push.register(&ctx.device);
     let lifetime = Duration::from_secs(heartbeat.into());
     tracing::debug!(user = %ctx.device.user, device_id = %ctx.device.device_id,
@@ -162,7 +174,30 @@ pub async fn handle(
     let outcome = push::wait_for_changes(ctx, backends, &watched, lifetime, &registration).await?;
     tracing::debug!(user = %ctx.device.user, device_id = %ctx.device.device_id,
         ?outcome, "Ping done");
-    Ok(match outcome {
+    record(backends, ctx, &outcome);
+    Ok(reply(outcome))
+}
+
+/// Remembers what Ping reported, for loop detection.
+fn record(backends: Backends<'_>, ctx: &Context, outcome: &Outcome) {
+    let recorded: Vec<(String, String)> = match outcome {
+        Outcome::Changed(ids) => ids
+            .iter()
+            .map(|id| (id.clone(), status::CHANGES.to_owned()))
+            .collect(),
+        Outcome::Hierarchy => vec![(HIERARCHY.into(), status::FOLDER_SYNC_REQUIRED.into())],
+        _ => Vec::new(),
+    };
+    if !recorded.is_empty() {
+        backends
+            .push
+            .loops
+            .record(&ctx.device, Command::Ping, recorded);
+    }
+}
+
+fn reply(outcome: Outcome) -> Reply {
+    match outcome {
         Outcome::Changed(ids) => {
             let mut folders = el(p::FOLDERS);
             for id in &ids {
@@ -177,7 +212,7 @@ pub async fn handle(
         Outcome::Expired | Outcome::Interrupted => only(status::EXPIRED),
         Outcome::Hierarchy => only(status::FOLDER_SYNC_REQUIRED),
         Outcome::Failed => only(status::SERVER_ERROR),
-    })
+    }
 }
 
 /// Parses a Ping document; `None` if it is malformed.

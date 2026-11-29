@@ -13,12 +13,14 @@
 //! Folder changes sent by the device inside FolderSync are ignored, as in
 //! Z-Push; devices use FolderCreate/FolderUpdate/FolderDelete for that.
 
+use rustsync_eas::Command;
 use rustsync_eas::codepage::folder_hierarchy as fh;
 use rustsync_wbxml::Element;
 
 use super::{Backends, Context, HandlerError, Reply};
 use crate::hierarchy::{self, Folder};
 use crate::imap;
+use crate::loopdetect::HIERARCHY;
 
 /// FolderSync `Status` values (MS-ASCMD 2.2.3.177.5).
 mod status {
@@ -73,6 +75,23 @@ pub async fn handle(
         };
         known
     };
+
+    // Ported from Z-Push 2.7.7 foldersync.php (ZP-5): Sync keeps failing on
+    // a folder although the device ran FolderSync: make it start over.
+    let loops = &backends.push.loops;
+    if !initial && loops.hierarchy_resync_required(&ctx.device) {
+        loops.record(
+            &ctx.device,
+            Command::FolderSync,
+            vec![(HIERARCHY.into(), status::INVALID_SYNC_KEY.into())],
+        );
+        return Ok(wrap(status_only(status::INVALID_SYNC_KEY)));
+    }
+    loops.record(
+        &ctx.device,
+        Command::FolderSync,
+        vec![(HIERARCHY.into(), status::SUCCESS.into())],
+    );
 
     let creds = &ctx.credentials;
     let mailboxes = match imap::list_for(backends.mail, &creds.user, &creds.password).await {

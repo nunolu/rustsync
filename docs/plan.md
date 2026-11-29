@@ -16,7 +16,8 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    Done: auth cache (PR #9); Ping on IMAP NOTIFY (one IDLE connection per waiting device
    watching all its folders; STATUS polling where NOTIFY is missing), heartbeat bounds,
    saved Ping parameters, newer Ping ends the older one, SIGTERM ends waiting Pings (PR #10);
-   long-poll Sync (Wait, HeartbeatInterval), empty and Partial Sync from the cached request.
+   long-poll Sync (Wait, HeartbeatInterval), empty and Partial Sync from the cached request;
+   loop detection (broken-message skipping, Ping/Sync/FolderSync process loops).
 5. **Contacts and calendar**: CardDAV and CalDAV sync, recurrence, time zones,
    MeetingResponse.
 6. **Extras**: Search, Settings, Find (16.1).

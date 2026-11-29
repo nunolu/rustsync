@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod hierarchy;
 pub mod http;
 pub mod imap;
+pub mod loopdetect;
 pub mod mail;
 pub mod push;
 pub mod smtp;
