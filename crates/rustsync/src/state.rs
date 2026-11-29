@@ -2,15 +2,19 @@
 //!
 //! Holds what Z-Push 2.7.7 keeps in its device manager and state machine:
 //! known devices, their provisioning policy key and device information.
-//! Sync state (folder and item sync keys) is added with FolderSync and Sync.
+//! the folder hierarchy last sent to each device (FolderSync), and stable
+//! folder ids. Item sync state is added with Sync.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::hierarchy::Folder;
+
 /// Current schema version, stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE device (
@@ -25,6 +29,22 @@ CREATE TABLE device (
     first_seen   INTEGER NOT NULL DEFAULT (unixepoch()),
     last_seen    INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (user, device_id)
+) STRICT;
+";
+
+const SCHEMA_V2: &str = "
+CREATE TABLE folder_id (
+    id        INTEGER PRIMARY KEY,
+    user      TEXT NOT NULL,
+    imap_name TEXT NOT NULL,
+    UNIQUE (user, imap_name)
+) STRICT;
+CREATE TABLE hierarchy (
+    user      TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    sync_key  INTEGER NOT NULL,
+    folders   TEXT NOT NULL,
+    PRIMARY KEY (user, device_id, sync_key)
 ) STRICT;
 ";
 
@@ -59,6 +79,8 @@ pub enum StateError {
     Task(tokio::task::JoinError),
     /// The database was written by a newer rustsync.
     TooNew(i64),
+    /// A stored JSON snapshot could not be read.
+    Corrupt(serde_json::Error),
 }
 
 impl std::fmt::Display for StateError {
@@ -67,6 +89,7 @@ impl std::fmt::Display for StateError {
             Self::Sqlite(e) => write!(f, "state database error: {e}"),
             Self::Task(e) => write!(f, "state task failed: {e}"),
             Self::TooNew(v) => write!(f, "state database schema {v} is newer than this rustsync"),
+            Self::Corrupt(e) => write!(f, "corrupt state snapshot: {e}"),
         }
     }
 }
@@ -114,6 +137,9 @@ impl StateStore {
         }
         if version < 1 {
             conn.execute_batch(SCHEMA_V1)?;
+        }
+        if version < 2 {
+            conn.execute_batch(SCHEMA_V2)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
@@ -225,6 +251,104 @@ impl StateStore {
         .await
     }
 
+    /// Returns stable numeric ids for the user's mailboxes, allocating new
+    /// ids for mailboxes not seen before. Ids are per user, so a renamed
+    /// mailbox gets a new id (and devices see a delete plus an add).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn folder_ids(
+        &self,
+        user: &str,
+        mailboxes: Vec<String>,
+    ) -> Result<HashMap<String, u64>, StateError> {
+        let user = user.to_owned();
+        self.with(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let mut ids = HashMap::with_capacity(mailboxes.len());
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO folder_id (user, imap_name) VALUES (?1, ?2)
+                     ON CONFLICT (user, imap_name) DO NOTHING",
+                )?;
+                let mut select = tx.prepare_cached(
+                    "SELECT id FROM folder_id WHERE user = ?1 AND imap_name = ?2",
+                )?;
+                for name in mailboxes {
+                    insert.execute(params![user, name])?;
+                    let id: i64 = select.query_row(params![user, name], |r| r.get(0))?;
+                    ids.insert(name, id.cast_unsigned());
+                }
+            }
+            tx.commit()?;
+            Ok(ids)
+        })
+        .await
+    }
+
+    /// Returns the folders sent to the device under `sync_key`.
+    ///
+    /// The current and the previous key are kept, so a device that lost a
+    /// response can repeat its request with the older key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure or a corrupt snapshot.
+    pub async fn hierarchy(
+        &self,
+        key: &DeviceKey,
+        sync_key: u64,
+    ) -> Result<Option<Vec<Folder>>, StateError> {
+        let (user, id) = (key.user.clone(), key.device_id.clone());
+        let sync_key = sync_key.cast_signed();
+        let json = self
+            .with(move |c| {
+                c.query_row(
+                    "SELECT folders FROM hierarchy
+                     WHERE user = ?1 AND device_id = ?2 AND sync_key = ?3",
+                    params![user, id, sync_key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .await?;
+        json.map(|j| serde_json::from_str(&j).map_err(StateError::Corrupt))
+            .transpose()
+    }
+
+    /// Stores the folders sent to the device under `sync_key` and forgets
+    /// keys older than `sync_key - 1`. Key 1 starts a new chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] on database failure.
+    pub async fn set_hierarchy(
+        &self,
+        key: &DeviceKey,
+        sync_key: u64,
+        folders: &[Folder],
+    ) -> Result<(), StateError> {
+        let json = serde_json::to_string(folders).map_err(StateError::Corrupt)?;
+        let sync_key = sync_key.cast_signed();
+        let (user, id) = (key.user.clone(), key.device_id.clone());
+        self.with(move |c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM hierarchy WHERE user = ?1 AND device_id = ?2
+                 AND (sync_key + 1 < ?3 OR ?3 = 1)",
+                params![user, id, sync_key],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO hierarchy (user, device_id, sync_key, folders)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![user, id, sync_key, json],
+            )?;
+            tx.commit()
+        })
+        .await
+    }
+
     /// Reads device information (for tests; admin tooling later).
     #[cfg(test)]
     ///
@@ -258,6 +382,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::{DeviceInfo, DeviceKey, StateStore};
+    use crate::hierarchy::Folder;
 
     fn key() -> DeviceKey {
         DeviceKey {
@@ -280,6 +405,58 @@ mod tests {
         };
         s.set_device_info(&key(), info.clone()).await.unwrap();
         assert_eq!(s.device_info(&key()).await.unwrap(), Some(info));
+    }
+
+    #[tokio::test]
+    async fn folder_ids_are_stable_per_user() {
+        let s = StateStore::in_memory().unwrap();
+        let a = s
+            .folder_ids("a@x", vec!["INBOX".into(), "Sent".into()])
+            .await
+            .unwrap();
+        let again = s
+            .folder_ids("a@x", vec!["Sent".into(), "Trash".into(), "INBOX".into()])
+            .await
+            .unwrap();
+        assert_eq!(a["INBOX"], again["INBOX"]);
+        assert_eq!(a["Sent"], again["Sent"]);
+        assert!(!a.values().any(|v| *v == again["Trash"]));
+        let b = s.folder_ids("b@x", vec!["INBOX".into()]).await.unwrap();
+        assert_ne!(a["INBOX"], b["INBOX"]);
+    }
+
+    #[tokio::test]
+    async fn stores_hierarchy_snapshot() {
+        let s = StateStore::in_memory().unwrap();
+        assert!(s.hierarchy(&key(), 1).await.unwrap().is_none());
+        let folder = |n: &str| Folder {
+            server_id: n.into(),
+            parent_id: "0".into(),
+            display_name: n.into(),
+            kind: 12,
+            imap_name: n.into(),
+        };
+        for k in 1..=3 {
+            s.set_hierarchy(&key(), k, &[folder(&k.to_string())])
+                .await
+                .unwrap();
+        }
+        assert!(
+            s.hierarchy(&key(), 1).await.unwrap().is_none(),
+            "older keys are dropped"
+        );
+        assert_eq!(
+            s.hierarchy(&key(), 2).await.unwrap(),
+            Some(vec![folder("2")])
+        );
+        assert_eq!(
+            s.hierarchy(&key(), 3).await.unwrap(),
+            Some(vec![folder("3")])
+        );
+        // A reset (key 1) discards the old chain.
+        s.set_hierarchy(&key(), 1, &[]).await.unwrap();
+        assert!(s.hierarchy(&key(), 3).await.unwrap().is_none());
+        assert_eq!(s.hierarchy(&key(), 1).await.unwrap(), Some(vec![]));
     }
 
     #[test]

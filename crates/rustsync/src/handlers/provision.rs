@@ -203,24 +203,16 @@ fn text(tag: u8, value: &str) -> Element {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use rustsync_eas::Command;
     use rustsync_eas::codepage::{provision as p, settings as s};
-    use rustsync_eas::{Command, ProtocolVersion};
     use rustsync_wbxml::Element;
 
     use super::{POLICY_TYPE_WBXML, handle};
-    use crate::handlers::Context;
-    use crate::state::{DeviceKey, StateStore};
+    use crate::handlers::{Context, test_context};
+    use crate::state::StateStore;
 
     fn ctx() -> Context {
-        Context {
-            device: DeviceKey {
-                user: "nuno@example.org".into(),
-                device_id: "abc123".into(),
-            },
-            device_type: "iPhone".into(),
-            version: ProtocolVersion::V16_1,
-            command: Command::Provision,
-        }
+        test_context(Command::Provision)
     }
 
     fn policy_request(key: Option<&str>) -> Element {

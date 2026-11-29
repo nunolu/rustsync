@@ -1,17 +1,49 @@
 //! ActiveSync command handlers.
 
+pub mod foldersync;
 pub mod provision;
+
+use std::fmt;
 
 use rustsync_eas::{Command, ProtocolVersion};
 use rustsync_wbxml::Element;
 
+use crate::imap::MailStore;
 use crate::state::{DeviceKey, StateError, StateStore};
+
+/// The user's verified login, passed on to the IMAP backend.
+#[derive(Clone)]
+pub struct Credentials {
+    /// Login name as the user typed it (Dovecot may be case-sensitive).
+    pub user: String,
+    /// Password.
+    pub password: String,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Backends available to handlers.
+#[derive(Clone, Copy)]
+pub struct Backends<'a> {
+    /// Device and sync state.
+    pub state: &'a StateStore,
+    /// Mail access.
+    pub mail: &'a dyn MailStore,
+}
 
 /// Everything a handler needs to know about the request.
 #[derive(Debug, Clone)]
 pub struct Context {
     /// Authenticated user and device.
     pub device: DeviceKey,
+    /// The verified login.
+    pub credentials: Credentials,
     /// Device type, e.g. `iPhone`.
     #[expect(dead_code, reason = "used by the FolderSync and Sync handlers")]
     pub device_type: String,
@@ -27,6 +59,9 @@ pub struct Context {
 pub enum Reply {
     /// A WBXML document (HTTP 200).
     Wbxml(Element),
+    /// A WBXML document plus the `MS-ASProtocolVersions` and
+    /// `MS-ASProtocolCommands` headers (FolderSync with SyncKey 0).
+    WbxmlWithProtocolHeaders(Element),
     /// The command is not implemented yet (HTTP 501).
     NotImplemented,
 }
@@ -35,7 +70,7 @@ pub enum Reply {
 #[derive(Debug)]
 pub enum HandlerError {
     /// The request body is missing or malformed (HTTP 400).
-    #[expect(dead_code, reason = "used by the FolderSync and Sync handlers")]
+    #[expect(dead_code, reason = "used by the Sync handler")]
     BadRequest(&'static str),
     /// State storage failed (HTTP 500).
     State(StateError),
@@ -63,11 +98,32 @@ impl std::fmt::Display for HandlerError {
 /// Returns [`HandlerError`] for malformed requests or storage failures.
 pub async fn dispatch(
     ctx: &Context,
-    state: &StateStore,
+    backends: Backends<'_>,
     body: Option<&Element>,
 ) -> Result<Reply, HandlerError> {
     match ctx.command {
-        Command::Provision => provision::handle(ctx, state, body).await.map(Reply::Wbxml),
+        Command::Provision => provision::handle(ctx, backends.state, body)
+            .await
+            .map(Reply::Wbxml),
+        Command::FolderSync => foldersync::handle(ctx, backends, body).await,
         _ => Ok(Reply::NotImplemented),
+    }
+}
+
+/// A context for handler tests.
+#[cfg(test)]
+pub fn test_context(command: Command) -> Context {
+    Context {
+        device: DeviceKey {
+            user: "nuno@example.org".into(),
+            device_id: "abc123".into(),
+        },
+        credentials: Credentials {
+            user: "nuno@example.org".into(),
+            password: "pw".into(),
+        },
+        device_type: "iPhone".into(),
+        version: ProtocolVersion::V16_1,
+        command,
     }
 }

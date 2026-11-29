@@ -14,7 +14,8 @@ use base64::engine::general_purpose::STANDARD;
 use rustsync_eas::{Command, ProtocolVersion, RequestParams};
 
 use crate::auth::{AuthResult, Authenticator};
-use crate::handlers::{self, Context, HandlerError, Reply};
+use crate::handlers::{self, Backends, Context, Credentials, HandlerError, Reply};
+use crate::imap::MailStore;
 use crate::state::{DeviceKey, StateStore};
 
 /// The path every ActiveSync client uses.
@@ -31,6 +32,8 @@ pub struct AppState {
     pub auth: Arc<dyn Authenticator>,
     /// Device and sync state.
     pub state: StateStore,
+    /// Mail backend.
+    pub mail: Arc<dyn MailStore>,
 }
 
 /// Content type of ActiveSync request and response bodies.
@@ -66,8 +69,8 @@ async fn activesync(
             .into_response();
     }
 
-    let user = match authenticate(&state, &headers).await {
-        Ok(user) => user,
+    let credentials = match authenticate(&state, &headers).await {
+        Ok(c) => c,
         Err(resp) => {
             if let Some(user) = basic_credentials(&headers).map(|(u, _)| u) {
                 // Stable format for a fail2ban filter.
@@ -83,6 +86,7 @@ async fn activesync(
     if method == Method::OPTIONS {
         return options_response();
     }
+    let user = credentials.user.clone();
 
     let params = match RequestParams::parse(query.as_deref().unwrap_or("")) {
         Ok(p) => p,
@@ -133,12 +137,30 @@ async fn activesync(
     tracing::info!(%user, device_id = %device.device_id, %command, %version, "request");
     let ctx = Context {
         device,
+        credentials,
         device_type,
         version,
         command,
     };
-    match handlers::dispatch(&ctx, &state.state, request.as_ref()).await {
+    let backends = Backends {
+        state: &state.state,
+        mail: state.mail.as_ref(),
+    };
+    reply_response(
+        command,
+        handlers::dispatch(&ctx, backends, request.as_ref()).await,
+    )
+}
+
+/// Turns a handler's result into the HTTP response.
+fn reply_response(command: Command, result: Result<Reply, HandlerError>) -> Response {
+    match result {
         Ok(Reply::Wbxml(doc)) => wbxml_response(&doc),
+        Ok(Reply::WbxmlWithProtocolHeaders(doc)) => {
+            let mut resp = wbxml_response(&doc);
+            add_protocol_headers(resp.headers_mut());
+            resp
+        }
         Ok(Reply::NotImplemented) => {
             tracing::debug!(%command, "command not implemented yet");
             StatusCode::NOT_IMPLEMENTED.into_response()
@@ -232,22 +254,27 @@ fn wbxml_response(doc: &rustsync_wbxml::Element) -> Response {
 }
 
 fn options_response() -> Response {
-    let commands = Command::ALL.map(Command::as_str).join(",");
     let mut resp = StatusCode::OK.into_response();
     let h = resp.headers_mut();
     h.insert(
         "ms-server-activesync",
         HeaderValue::from_static(ProtocolVersion::LATEST.as_str()),
     );
+    add_protocol_headers(h);
+    h.insert(header::ALLOW, HeaderValue::from_static("OPTIONS, POST"));
+    h.insert("public", HeaderValue::from_static("OPTIONS, POST"));
+    resp
+}
+
+/// Adds `MS-ASProtocolVersions` and `MS-ASProtocolCommands`.
+fn add_protocol_headers(h: &mut HeaderMap) {
+    let commands = Command::ALL.map(Command::as_str).join(",");
     if let Ok(v) = HeaderValue::from_str(&ProtocolVersion::header_value()) {
         h.insert("ms-asprotocolversions", v);
     }
     if let Ok(v) = HeaderValue::from_str(&commands) {
         h.insert("ms-asprotocolcommands", v);
     }
-    h.insert(header::ALLOW, HeaderValue::from_static("OPTIONS, POST"));
-    h.insert("public", HeaderValue::from_static("OPTIONS, POST"));
-    resp
 }
 
 fn header_version(headers: &HeaderMap) -> Option<ProtocolVersion> {
@@ -259,8 +286,8 @@ fn header_version(headers: &HeaderMap) -> Option<ProtocolVersion> {
         .ok()
 }
 
-/// Returns the authenticated user name, or the response to send.
-async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<String, Box<Response>> {
+/// Returns the verified credentials, or the response to send.
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Credentials, Box<Response>> {
     let challenge = || {
         (
             StatusCode::UNAUTHORIZED,
@@ -271,7 +298,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<String, B
     };
     let (user, password) = basic_credentials(headers).ok_or_else(challenge)?;
     match state.auth.verify(&user, &password).await {
-        Ok(AuthResult::Accepted) => Ok(user),
+        Ok(AuthResult::Accepted) => Ok(Credentials { user, password }),
         Ok(AuthResult::Rejected) => Err(challenge()),
         Err(e) => {
             tracing::error!("authentication backend error: {e}");
@@ -314,6 +341,7 @@ mod tests {
 
     use super::{ACTIVESYNC_PATH, AppState, router};
     use crate::auth::{AuthFuture, AuthResult, Authenticator};
+    use crate::imap::{MailFuture, MailStore, Mailbox};
     use crate::state::StateStore;
 
     struct OnePassword;
@@ -331,10 +359,27 @@ mod tests {
         }
     }
 
+    /// A mail store with only an Inbox.
+    struct InboxOnly;
+
+    impl MailStore for InboxOnly {
+        fn mailboxes<'a>(&'a self, _: &'a str, _: &'a str) -> MailFuture<'a, Vec<Mailbox>> {
+            Box::pin(async {
+                Ok(vec![Mailbox {
+                    name: "INBOX".into(),
+                    delimiter: Some('.'),
+                    special: None,
+                    selectable: true,
+                }])
+            })
+        }
+    }
+
     fn app() -> axum::Router {
         router(AppState {
             auth: Arc::new(OnePassword),
             state: StateStore::in_memory().unwrap(),
+            mail: Arc::new(InboxOnly),
         })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
     }
@@ -446,6 +491,14 @@ mod tests {
         rustsync_wbxml::encode(&doc).unwrap()
     }
 
+    fn foldersync_body(key: &str) -> Vec<u8> {
+        use rustsync_eas::codepage::folder_hierarchy as fh;
+        use rustsync_wbxml::Element;
+        let doc = Element::new(fh::PAGE, fh::FOLDER_SYNC)
+            .with(Element::new(fh::PAGE, fh::SYNC_KEY).with(key));
+        rustsync_wbxml::encode(&doc).unwrap()
+    }
+
     async fn policy_key_from(resp: axum::response::Response) -> String {
         use http_body_util::BodyExt as _;
         use rustsync_eas::codepage::provision as p;
@@ -486,9 +539,22 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        let resp = call(post(FOLDERSYNC, Some(&key), Vec::new()))
+        let resp = call(post(FOLDERSYNC, Some(&key), foldersync_body("0")))
             .await
             .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()["ms-asprotocolversions"],
+            "14.0,14.1,16.0,16.1",
+            "FolderSync with SyncKey 0 announces versions"
+        );
+        let resp = call(post(
+            "Cmd=Sync&DeviceId=abc&DeviceType=iPhone",
+            Some(&key),
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
 
         let resp = call(post(FOLDERSYNC, Some("0"), Vec::new())).await.unwrap();

@@ -3,7 +3,9 @@
 mod auth;
 mod config;
 mod handlers;
+mod hierarchy;
 mod http;
+mod imap;
 mod state;
 
 use std::net::SocketAddr;
@@ -16,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 use crate::auth::ImapAuthenticator;
 use crate::config::Config;
 use crate::http::{AppState, router};
+use crate::imap::ImapConnector;
 use crate::state::StateStore;
 
 const USAGE: &str = "usage: rustsync [--config <path>] | --version";
@@ -78,6 +81,7 @@ async fn serve(config: Config) -> std::io::Result<()> {
     let state = AppState {
         auth: Arc::new(ImapAuthenticator::new(config.imap.clone())),
         state: store,
+        mail: Arc::new(ImapConnector::new(config.imap.clone())),
     };
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;

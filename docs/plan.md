@@ -4,7 +4,8 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
 
 1. **Groundwork**: workspace, CI, licence, WBXML codec, fuzzing. *(PR #2)*
 2. **Protocol core** *(in progress)*: HTTP endpoint, OPTIONS, Autodiscover, Basic auth via IMAP LOGIN,
-   EAS code pages, Provision, FolderSync, state store.
+   EAS code pages, Provision, FolderSync, state store. Done: everything except Autodiscover
+   (HTTP and auth in PR #3, Provision and state in PR #4, FolderSync in the next PR).
 3. **Email**: Sync for mail, body preferences, ItemOperations, MoveItems, flags,
    SendMail, SmartReply, SmartForward.
 4. **Push**: Ping on IMAP IDLE, heartbeat, loop detection. Benchmark against Z-Push.

@@ -67,4 +67,9 @@ CI runs all of these. A change is done only when they all pass.
   fuzz target.
 - New protocol behaviour comes with a test, preferably a golden WBXML fixture
   recorded from a real device against Z-Push 2.7.7.
-- Work on a branch and open a pull request. Never push to `main` directly.
+- Work on a branch and open a pull request. Never push new work to `main` directly.
+- Commits are authored and committed as `nunolu <16239321+nunolu@users.noreply.github.com>`,
+  with no `Co-Authored-By` trailer.
+- Merge a pull request once CI is green by fast-forwarding `main` to its head
+  (`git push origin <branch>:main`), so every commit keeps its author. Do not use
+  GitHub's merge or squash buttons: they create commits authored by someone else.
