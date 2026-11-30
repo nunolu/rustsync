@@ -286,6 +286,7 @@ mod tests {
         inbox: String,
         trash: String,
         contacts: String,
+        gal: crate::gal::Cache,
     }
 
     async fn env() -> Env {
@@ -309,6 +310,7 @@ mod tests {
             inbox: ids["INBOX"].to_string(),
             trash: ids["Trash"].to_string(),
             contacts: ids[&card].to_string(),
+            gal: crate::gal::Cache::default(),
         }
     }
 
@@ -320,6 +322,7 @@ mod tests {
                 smtp: &crate::smtp::fake::NoSubmission,
                 push: &self.push,
                 dav: Some(&self.dav),
+                gal: &self.gal,
             }
         }
 

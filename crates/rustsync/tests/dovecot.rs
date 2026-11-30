@@ -24,6 +24,7 @@ struct Env {
     user: String,
     password: String,
     inbox: String,
+    gal: rustsync::gal::Cache,
 }
 
 /// Sets up user `n` with an empty INBOX; `None` without a test server.
@@ -55,6 +56,7 @@ async fn env(n: u32) -> Option<Env> {
         inbox: ids["INBOX"].to_string(),
         user,
         password,
+        gal: rustsync::gal::Cache::default(),
     })
 }
 
@@ -82,6 +84,7 @@ impl Env {
             smtp: &NoSmtp,
             push: &self.push,
             dav: None,
+            gal: &self.gal,
         }
     }
 
@@ -294,4 +297,81 @@ async fn heartbeat_sync_returns_new_mail() {
         .and_then(|c| c.child(s::PAGE, s::COMMANDS))
         .expect("the new message");
     assert_eq!(commands.elements().count(), 1);
+}
+
+#[tokio::test]
+async fn search_finds_mail_with_utf8_and_dates() {
+    use rustsync_eas::codepage::{email as em, search as sr};
+    let Some(env) = env(7).await else { return };
+    let mut s = env.connector.open(&env.user, &env.password).await.unwrap();
+    for (subject, from) in [
+        ("Grüße aus Köln", "Jörg <joerg@example.org>"),
+        ("Budget \"2027\"", "Anna <anna@example.org>"),
+        ("Lunch", "Bruno <bruno@example.org>"),
+    ] {
+        let msg = format!(
+            "From: {from}\r\nTo: user7@example.org\r\nSubject: =?UTF-8?B?{}?=\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\r\nHallo {subject}\r\n",
+            base64_encode(subject)
+        );
+        s.append("INBOX", Flags(0), msg.as_bytes()).await.unwrap();
+    }
+    s.logout().await.unwrap();
+
+    let search = |text: &str, after: Option<&str>| {
+        let mut and = Element::new(sr::PAGE, sr::AND)
+            .with(Element::new(s::PAGE, s::CLASS).with("Email"))
+            .with(Element::new(s::PAGE, s::COLLECTION_ID).with(env.inbox.as_str()))
+            .with(Element::new(sr::PAGE, sr::FREE_TEXT).with(text));
+        if let Some(t) = after {
+            and = and.with(
+                Element::new(sr::PAGE, sr::GREATER_THAN)
+                    .with(Element::new(em::PAGE, em::DATE_RECEIVED))
+                    .with(Element::new(sr::PAGE, sr::VALUE).with(t)),
+            );
+        }
+        Element::new(sr::PAGE, sr::SEARCH).with(
+            Element::new(sr::PAGE, sr::STORE)
+                .with(Element::new(sr::PAGE, sr::NAME).with("Mailbox"))
+                .with(Element::new(sr::PAGE, sr::QUERY).with(and)),
+        )
+    };
+    let subjects = |r: &Element| -> Vec<String> {
+        let store = r
+            .child(sr::PAGE, sr::RESPONSE)
+            .and_then(|x| x.child(sr::PAGE, sr::STORE))
+            .unwrap();
+        assert_eq!(
+            store
+                .child(sr::PAGE, sr::STATUS)
+                .and_then(Element::text)
+                .as_deref(),
+            Some("1")
+        );
+        store
+            .elements()
+            .filter_map(|e| e.child(sr::PAGE, sr::PROPERTIES))
+            .filter_map(|p| p.child(em::PAGE, em::SUBJECT).and_then(Element::text))
+            .collect()
+    };
+    let r = env.run(Command::Search, &search("köln", None)).await;
+    assert_eq!(subjects(&r), ["Grüße aus Köln"]);
+    let r = env
+        .run(Command::Search, &search("\"2027\" anna", None))
+        .await;
+    assert_eq!(subjects(&r), ["Budget \"2027\""]);
+    let r = env.run(Command::Search, &search("hallo", None)).await;
+    assert_eq!(subjects(&r).len(), 3);
+    let r = env
+        .run(
+            Command::Search,
+            &search("hallo", Some("2100-01-01T00:00:00.000Z")),
+        )
+        .await;
+    assert!(subjects(&r).is_empty());
+}
+
+fn base64_encode(s: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(s)
 }

@@ -7,6 +7,7 @@ pub mod meetingresponse;
 pub mod moveitems;
 pub mod ping;
 pub mod provision;
+pub mod search;
 pub mod sendmail;
 pub mod sync;
 
@@ -51,6 +52,8 @@ pub struct Backends<'a> {
     pub push: &'a Push,
     /// Contacts and calendars, if a DAV server is configured.
     pub dav: Option<&'a dyn DavStore>,
+    /// Address books held for GAL searches.
+    pub gal: &'a crate::gal::Cache,
 }
 
 impl Context {
@@ -141,6 +144,7 @@ pub async fn dispatch(
         Command::GetItemEstimate => getitemestimate::handle(ctx, backends, body).await,
         Command::Ping => ping::handle(ctx, backends, body).await,
         Command::MeetingResponse => meetingresponse::handle(ctx, backends, body).await,
+        Command::Search => search::handle(ctx, backends, body).await,
         _ => Ok(Reply::NotImplemented),
     }
 }

@@ -56,6 +56,7 @@ cargo deny check                      # licences and advisories
 cd fuzz && cargo +nightly fuzz run wbxml_decode -- -max_total_time=60
 cd fuzz && cargo +nightly fuzz run query_parse -- -max_total_time=60
 cd fuzz && cargo +nightly fuzz run mail_convert -- -max_total_time=60
+cd fuzz && cargo +nightly fuzz run search_query -- -max_total_time=60
 ```
 
 CI runs all of these. A change is done only when they all pass.

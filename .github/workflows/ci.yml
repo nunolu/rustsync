@@ -94,3 +94,5 @@ jobs:
         working-directory: fuzz
       - run: cargo fuzz run dav_xml -- -max_total_time=60
         working-directory: fuzz
+      - run: cargo fuzz run search_query -- -max_total_time=60
+        working-directory: fuzz

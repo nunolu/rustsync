@@ -97,6 +97,7 @@ async fn serve(config: Config) -> std::io::Result<()> {
             ..config.push.clone()
         })),
         dav,
+        gal: Arc::default(),
     };
     let push = Arc::clone(&state.push);
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();

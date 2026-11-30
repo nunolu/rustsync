@@ -110,6 +110,13 @@ fn parse(root: &Element) -> Request {
                 let field = |t| e.child(cm::PAGE, t).and_then(Element::text);
                 req.folder_id = field(cm::FOLDER_ID);
                 req.item_id = field(cm::ITEM_ID);
+                // A search result names the message by its LongId.
+                if let Some(long) = field(cm::LONG_ID)
+                    && let Some((folder, uid)) = crate::search::parse_long_id(&long)
+                {
+                    req.folder_id = Some(folder.to_owned());
+                    req.item_id = Some(uid.to_string());
+                }
             }
             _ => {}
         }
@@ -346,6 +353,7 @@ Subject: hello\r\n\r\nHi there\r\n";
             smtp: &env.smtp,
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
             dav: None,
+            gal: &crate::gal::Cache::default(),
         };
         match handle(&test_context(command), backends, Some(&body))
             .await
@@ -364,6 +372,17 @@ Subject: hello\r\n\r\nHi there\r\n";
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn source_by_long_id() {
+        let root = Element::new(cm::PAGE, cm::SMART_REPLY).with(
+            Element::new(cm::PAGE, cm::SOURCE)
+                .with(Element::new(cm::PAGE, cm::LONG_ID).with("7:42")),
+        );
+        let req = super::parse(&root);
+        assert_eq!(req.folder_id.as_deref(), Some("7"));
+        assert_eq!(req.item_id.as_deref(), Some("42"));
     }
 
     #[tokio::test]

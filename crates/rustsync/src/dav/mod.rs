@@ -181,6 +181,12 @@ pub trait DavStore: Send + Sync {
         crate::tz::Zone::utc()
     }
 
+    /// Shared address books searched as the Global Address List besides
+    /// the user's own (`[dav] gal`).
+    fn gal_collections(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The user's collections, creating a default address book, calendar
     /// and task list if there is none.
     fn collections<'a>(&'a self, login: Login<'a>) -> DavFuture<'a, Vec<Collection>>;

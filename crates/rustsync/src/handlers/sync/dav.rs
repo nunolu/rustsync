@@ -886,6 +886,7 @@ mod tests {
             smtp: &env.smtp,
             push: &env.push,
             dav: Some(&env.dav),
+            gal: &crate::gal::Cache::default(),
         };
         let Reply::Wbxml(doc) = handle(&test_context(Command::Sync), backends, Some(&body))
             .await

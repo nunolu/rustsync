@@ -26,6 +26,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::config::{ImapConfig, ImapSecurity};
+use crate::search::{Found, MAX_HITS, MailQuery};
 
 /// Upper bound for connecting and logging in.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -349,6 +350,10 @@ pub trait MailSession: Send {
     /// Reads a mailbox's stat (STATUS).
     fn status<'a>(&'a mut self, mailbox: &'a str) -> MailFuture<'a, MailboxStat>;
 
+    /// Searches a mailbox (`UID SEARCH`). Date limits are applied by the
+    /// day; the caller checks the exact times of the hits.
+    fn search<'a>(&'a mut self, mailbox: &'a str, query: &'a MailQuery) -> MailFuture<'a, Found>;
+
     /// Stores a message (APPEND) with the given [`Flags`] bits.
     fn append<'a>(
         &'a mut self,
@@ -652,6 +657,35 @@ impl MailSession for ImapSession {
                 messages: mb.exists,
                 highest_modseq: mb.highest_modseq,
             })
+        }))
+    }
+
+    fn search<'a>(&'a mut self, mailbox: &'a str, query: &'a MailQuery) -> MailFuture<'a, Found> {
+        Box::pin(bounded(async move {
+            self.select(mailbox).await?;
+            let mut uids: Vec<u32> = self
+                .session
+                .uid_search(query.imap_criteria())
+                .await?
+                .into_iter()
+                .collect();
+            let total = uids.len();
+            // The newest messages have the highest UIDs.
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            uids.truncate(MAX_HITS);
+            let mut hits = Vec::with_capacity(uids.len());
+            if !uids.is_empty() {
+                let fetches: Vec<_> = self
+                    .session
+                    .uid_fetch(uid_set(&uids), "(UID INTERNALDATE)")
+                    .await?
+                    .try_collect()
+                    .await?;
+                hits.extend(fetches.iter().filter_map(|f| {
+                    Some((f.uid?, f.internal_date().map_or(0, |d| d.timestamp())))
+                }));
+            }
+            Ok(Found { total, hits })
         }))
     }
 
@@ -1143,6 +1177,38 @@ pub mod fake {
         }
     }
 
+    /// Whether a message matches a query, roughly as Dovecot decides:
+    /// case-insensitive substrings of the raw header lines or body. Dates
+    /// are by the day, as IMAP compares them.
+    fn fake_matches(m: &Message, q: &crate::search::MailQuery) -> bool {
+        use crate::search::Field;
+        let day = |t: i64| t.div_euclid(86_400);
+        if q.since.is_some_and(|s| day(m.date) < day(s) - 1)
+            || q.before.is_some_and(|b| day(m.date) > day(b) + 1)
+        {
+            return false;
+        }
+        let raw = String::from_utf8_lossy(&m.raw).to_lowercase();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let header = |name: &str, v: &str| {
+            head.lines()
+                .any(|l| l.starts_with(&format!("{name}:")) && l.contains(v))
+        };
+        q.terms.iter().all(|t| {
+            let v = t.value.to_lowercase();
+            match t.field {
+                Field::Text => raw.contains(&v),
+                Field::Body => body.contains(&v),
+                Field::Subject => header("subject", &v),
+                Field::From => header("from", &v),
+                Field::To => header("to", &v),
+                Field::Cc => header("cc", &v),
+                Field::Bcc => header("bcc", &v),
+                Field::Participants => ["from", "to", "cc"].iter().any(|h| header(h, &v)),
+            }
+        })
+    }
+
     /// A [`MailStore`] backed by a shared [`Server`].
     #[derive(Clone, Default)]
     pub struct FakeMail(pub Arc<Mutex<Server>>);
@@ -1388,6 +1454,33 @@ pub mod fake {
             } else {
                 Ok(s.stat(mailbox))
             })
+        }
+
+        fn search<'a>(
+            &'a mut self,
+            mailbox: &'a str,
+            query: &'a crate::search::MailQuery,
+        ) -> MailFuture<'a, crate::search::Found> {
+            let s = self.server();
+            if s.down {
+                return ready(Err(ImapError::Timeout));
+            }
+            let hits: Vec<(u32, i64)> = s
+                .folders
+                .get(mailbox)
+                .map(|f| {
+                    f.messages
+                        .iter()
+                        .rev()
+                        .filter(|(_, m)| fake_matches(m, query))
+                        .map(|(u, m)| (*u, m.date))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ready(Ok(crate::search::Found {
+                total: hits.len(),
+                hits,
+            }))
         }
 
         fn append<'a>(

@@ -8,6 +8,8 @@
 //!   Range and Total (MS-ASCMD 2.2.3.140); Z-Push ignores Range.
 //! - Fetch by CollectionId and ServerId returns the whole message with the
 //!   requested body preferences, or the collection's remembered ones.
+//!   A search result is fetched by its `search:LongId` instead, which the
+//!   response repeats.
 //! - EmptyFolderContents deletes every message of a folder. Subfolders are
 //!   kept: Z-Push deletes them too, which is folder management and comes
 //!   with FolderDelete.
@@ -17,13 +19,16 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use rustsync_eas::codepage::{air_sync as s, air_sync_base as asb, item_operations as io};
+use rustsync_eas::codepage::{
+    air_sync as s, air_sync_base as asb, item_operations as io, search as sr,
+};
 use rustsync_wbxml::{Element, Node};
 
 use super::sync::{CollectionState, SyncOptions, parse_options};
 use super::{Backends, Context, HandlerError, Reply};
 use crate::imap::{ImapError, MailSession};
 use crate::mail::{self, Rendering};
+use crate::search;
 
 /// ItemOperations `Status` values (MS-ASCMD 2.2.3.177.8).
 mod status {
@@ -109,17 +114,29 @@ impl Run<'_> {
                 .and_then(Element::text);
             return self.attachment(&reference, range.as_deref()).await;
         }
-        let collection = op.child(s::PAGE, s::COLLECTION_ID).and_then(Element::text);
-        let server_id = op.child(s::PAGE, s::SERVER_ID).and_then(Element::text);
+        let mut collection = op.child(s::PAGE, s::COLLECTION_ID).and_then(Element::text);
+        let mut server_id = op.child(s::PAGE, s::SERVER_ID).and_then(Element::text);
+        // A search result is fetched by its LongId (Z-Push: `folder:uid`).
+        let long_id = op.child(sr::PAGE, sr::LONG_ID).and_then(Element::text);
+        if let Some((folder, uid)) = long_id.as_deref().and_then(search::parse_long_id) {
+            collection = Some(folder.to_owned());
+            server_id = Some(uid.to_string());
+        } else if long_id.is_some() {
+            server_id = Some(String::new());
+            collection = Some(String::new());
+        }
         let (Some(collection), Some(server_id)) = (collection, server_id) else {
             return Ok(el(io::FETCH).with(text(io::STATUS, status::PROTOCOL_ERROR)));
         };
         let reply = |code: &str| {
-            el(io::FETCH)
-                .with(text(io::STATUS, code))
-                .with(Element::new(s::PAGE, s::COLLECTION_ID).with(collection.as_str()))
-                .with(Element::new(s::PAGE, s::SERVER_ID).with(server_id.as_str()))
-                .with(Element::new(s::PAGE, s::CLASS).with("Email"))
+            let fetch = el(io::FETCH).with(text(io::STATUS, code));
+            let fetch = match &long_id {
+                Some(id) => fetch.with(Element::new(sr::PAGE, sr::LONG_ID).with(id.as_str())),
+                None => fetch
+                    .with(Element::new(s::PAGE, s::COLLECTION_ID).with(collection.as_str()))
+                    .with(Element::new(s::PAGE, s::SERVER_ID).with(server_id.as_str())),
+            };
+            fetch.with(Element::new(s::PAGE, s::CLASS).with("Email"))
         };
         let (Some(mailbox), Ok(uid)) = (self.mailbox(&collection).await?, server_id.parse::<u32>())
         else {
@@ -306,6 +323,7 @@ a,b\r\n1,2\r\n--m--\r\n";
             smtp: &crate::smtp::fake::NoSubmission,
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
             dav: None,
+            gal: &crate::gal::Cache::default(),
         };
         let Reply::Wbxml(doc) = handle(
             &test_context(Command::ItemOperations),
@@ -344,6 +362,51 @@ a,b\r\n1,2\r\n--m--\r\n";
         e.child(io::PAGE, io::STATUS)
             .and_then(Element::text)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetches_search_results_by_long_id() {
+        use rustsync_eas::codepage::search as sr;
+        let state = StateStore::in_memory().unwrap();
+        let ids = state
+            .folder_ids("nuno@example.org", vec!["INBOX".into()])
+            .await
+            .unwrap();
+        let inbox = ids["INBOX"].to_string();
+        let mail = FakeMail::with_mailboxes(&[("INBOX", None)]);
+        let uid = mail.server().append("INBOX", 0, 0, MSG);
+        let by_long = |id: &str| {
+            Element::new(io::PAGE, io::FETCH)
+                .with(Element::new(io::PAGE, io::STORE).with("Mailbox"))
+                .with(Element::new(sr::PAGE, sr::LONG_ID).with(id))
+        };
+        let r = run(
+            &state,
+            &mail,
+            vec![by_long(&format!("{inbox}:{uid}")), by_long("bogus")],
+        )
+        .await;
+        assert_eq!(status(&r[0]), "1");
+        let order: Vec<(u8, u8)> = r[0].elements().map(|e| (e.page, e.tag)).collect();
+        assert_eq!(
+            order,
+            [
+                (io::PAGE, io::STATUS),
+                (sr::PAGE, sr::LONG_ID),
+                (s::PAGE, s::CLASS),
+                (io::PAGE, io::PROPERTIES)
+            ]
+        );
+        let props = r[0].child(io::PAGE, io::PROPERTIES).unwrap();
+        assert_eq!(
+            props
+                .child(em::PAGE, em::SUBJECT)
+                .unwrap()
+                .text()
+                .as_deref(),
+            Some("report")
+        );
+        assert_eq!(status(&r[1]), "14");
     }
 
     #[tokio::test]

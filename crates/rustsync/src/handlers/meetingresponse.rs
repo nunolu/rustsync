@@ -21,7 +21,7 @@
 //!   not passed on.
 
 use rustsync_eas::ProtocolVersion;
-use rustsync_eas::codepage::{air_sync_base as asb, meeting_response as mr};
+use rustsync_eas::codepage::{air_sync_base as asb, meeting_response as mr, search as sr};
 use rustsync_wbxml::Element;
 
 use super::{Backends, Context, HandlerError, Reply};
@@ -54,6 +54,7 @@ struct Request {
     instance_id: Option<String>,
     /// `SendResponse`, with the body text it carries.
     send: Option<String>,
+    /// A LongId that names no message.
     long_id: bool,
 }
 
@@ -85,7 +86,14 @@ fn parse(root: &Element) -> Vec<Request> {
                             .unwrap_or_default();
                         req.send = Some(body);
                     }
-                    (rustsync_eas::codepage::search::PAGE, _) => req.long_id = true,
+                    // A search result: `search:LongId` stands for both ids.
+                    (sr::PAGE, sr::LONG_ID) => match crate::search::parse_long_id(&text_of(e)) {
+                        Some((folder, uid)) => {
+                            folder.clone_into(&mut req.collection_id);
+                            req.request_id = uid.to_string();
+                        }
+                        None => req.long_id = true,
+                    },
                     _ => {}
                 }
             }
@@ -426,6 +434,7 @@ mod tests {
             smtp: &env.smtp,
             push: &env.push,
             dav: Some(&env.dav),
+            gal: &crate::gal::Cache::default(),
         };
         let mut root = Element::new(mr::PAGE, mr::MEETING_RESPONSE);
         for r in requests {

@@ -43,6 +43,8 @@ pub struct AppState {
     pub push: Arc<Push>,
     /// Contacts and calendars, if configured.
     pub dav: Option<Arc<dyn DavStore>>,
+    /// Address books held for GAL searches.
+    pub gal: Arc<crate::gal::Cache>,
 }
 
 /// Content type of ActiveSync request and response bodies.
@@ -157,6 +159,7 @@ async fn activesync(
         smtp: state.smtp.as_ref(),
         push: &state.push,
         dav: state.dav.as_deref(),
+        gal: &state.gal,
     };
     reply_response(
         command,
@@ -380,6 +383,7 @@ mod tests {
             smtp: Arc::new(crate::smtp::fake::NoSubmission),
             push: Arc::new(crate::push::Push::new(crate::config::PushConfig::default())),
             dav: None,
+            gal: Arc::default(),
         })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
     }
@@ -549,7 +553,7 @@ mod tests {
             "FolderSync with SyncKey 0 announces versions"
         );
         let resp = call(post(
-            "Cmd=Search&DeviceId=abc&DeviceType=iPhone",
+            "Cmd=ValidateCert&DeviceId=abc&DeviceType=iPhone",
             Some(&key),
             Vec::new(),
         ))

@@ -42,6 +42,8 @@ pub struct DavClient {
     calendar_name: String,
     tasks_name: String,
     zone: Zone,
+    /// Shared address books searched as the GAL.
+    gal: Vec<String>,
     tls: TlsConnector,
 }
 
@@ -106,7 +108,19 @@ impl DavClient {
                 .ok_or_else(|| DavError::Config(format!("unknown time zone {name}")))?,
             None => Zone::system(),
         };
+        let gal = config
+            .gal
+            .iter()
+            .map(|h| {
+                let mut h = normalize_href(h);
+                if !h.ends_with('/') {
+                    h.push('/');
+                }
+                h
+            })
+            .collect();
         Ok(Self {
+            gal,
             https,
             host,
             port,
@@ -448,6 +462,10 @@ fn etag_of(headers: &HeaderMap) -> Option<String> {
 impl DavStore for DavClient {
     fn zone(&self) -> Zone {
         self.zone.clone()
+    }
+
+    fn gal_collections(&self) -> Vec<String> {
+        self.gal.clone()
     }
 
     fn collections<'a>(&'a self, login: Login<'a>) -> DavFuture<'a, Vec<Collection>> {

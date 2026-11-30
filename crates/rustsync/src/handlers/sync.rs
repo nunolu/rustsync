@@ -1053,6 +1053,7 @@ mod tests {
             smtp: &crate::smtp::fake::NoSubmission,
             push: &env.push,
             dav: None,
+            gal: &crate::gal::Cache::default(),
         };
         handle(&test_context(Command::Sync), backends, body.as_ref())
             .await

@@ -36,6 +36,11 @@ calendar_name = "Calendar"
 # DAV has no push: while a device waits, its address books and calendars
 # are checked this often (seconds).
 poll_interval = 60
+# Address list (GAL) searches look in the user's own address books and in
+# these shared ones (paths on the DAV server; users need read access in
+# Radicale's rights file). There is no server-wide directory: an ISPConfig
+# server hosts unrelated domains.
+# gal = ["/directory/akki.lu/"]
 
 [state]
 # SQLite database for device and sync state.

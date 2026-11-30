@@ -57,6 +57,11 @@ pub struct DavConfig {
     /// device waits for changes (DAV has no push).
     #[serde(default = "default_poll_interval")]
     pub poll_interval: u64,
+    /// Shared address books searched as the Global Address List, as
+    /// paths on the DAV server (e.g. `/shared/directory/`), besides the
+    /// user's own address books. Users need read access to them.
+    #[serde(default)]
+    pub gal: Vec<String>,
 }
 
 impl Default for DavConfig {
@@ -68,6 +73,7 @@ impl Default for DavConfig {
             tasks_name: default_tasks_name(),
             timezone: None,
             poll_interval: default_poll_interval(),
+            gal: Vec::new(),
         }
     }
 }

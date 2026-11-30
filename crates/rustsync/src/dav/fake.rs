@@ -24,6 +24,8 @@ pub struct Server {
     pub down: bool,
     /// Requests seen, as `METHOD href`.
     pub log: Vec<String>,
+    /// Shared address books searched as the GAL.
+    pub gal: Vec<String>,
 }
 
 impl Server {
@@ -34,6 +36,10 @@ impl Server {
         self.objects
             .insert(href.to_owned(), (etag.clone(), data.to_owned()));
         etag
+    }
+
+    fn knows(&self, href: &str) -> bool {
+        self.collections.iter().any(|c| c.href == href) || self.gal.iter().any(|g| g == href)
     }
 
     fn check(&self) -> Result<(), DavError> {
@@ -99,6 +105,10 @@ fn ready<'a, T: Send + 'a>(r: Result<T, DavError>) -> DavFuture<'a, T> {
 }
 
 impl DavStore for FakeDav {
+    fn gal_collections(&self) -> Vec<String> {
+        self.server().gal.clone()
+    }
+
     fn collections<'a>(&'a self, _login: Login<'a>) -> DavFuture<'a, Vec<Collection>> {
         let s = self.server();
         ready(s.check().map(|()| s.collections.clone()))
@@ -108,7 +118,7 @@ impl DavStore for FakeDav {
         let mut s = self.server();
         s.log.push(format!("CTAG {href}"));
         let r = s.check().and_then(|()| {
-            if s.collections.iter().any(|c| c.href == href) {
+            if s.knows(href) {
                 Ok(Some(s.ctag(href)))
             } else {
                 Err(DavError::NotFound)
@@ -132,7 +142,7 @@ impl DavStore for FakeDav {
         let mut s = self.server();
         s.log.push(format!("LIST {href}"));
         let r = s.check().and_then(|()| {
-            if !s.collections.iter().any(|c| c.href == href) {
+            if !s.knows(href) {
                 return Err(DavError::NotFound);
             }
             Ok(s.objects

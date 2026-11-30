@@ -234,6 +234,7 @@ mod tests {
             smtp: &crate::smtp::fake::NoSubmission,
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
             dav: None,
+            gal: &crate::gal::Cache::default(),
         };
         let reply = handle(&test_context(Command::FolderSync), backends, body.as_ref())
             .await
@@ -383,6 +384,7 @@ mod tests {
                     smtp: &crate::smtp::fake::NoSubmission,
                     push: &crate::push::Push::new(crate::config::PushConfig::default()),
                     dav: Some(dav),
+                    gal: &crate::gal::Cache::default(),
                 };
                 match handle(
                     &test_context(Command::FolderSync),

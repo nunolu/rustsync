@@ -38,5 +38,10 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    MeetingResponse from mail or from the calendar stores the user's answer in the
    default calendar (the invitation mail is kept); 16.x sends the reply to the
    organizer (SendResponse) and the organizer's REQUEST/CANCEL messages to attendees.
-6. **Extras**: Search, Settings, Find (16.1).
+6. **Extras** *(in progress)*: Search, Settings, Find (16.1). Done: Search for mail (IMAP
+   SEARCH in the chosen folders, their subfolders or all of them, words and phrases, date
+   limits, newest first, paging; LongId accepted by ItemOperations, SmartReply/SmartForward
+   and MeetingResponse) and for the address list (the user's address books plus shared ones
+   from `[dav] gal`, prefix matching, held in memory by ctag, pictures within MaxSize and
+   MaxPictures).
 7. **Deployment**: ISPConfig vhost snippet, systemd unit, fail2ban filter, install guide.

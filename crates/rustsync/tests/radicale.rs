@@ -87,6 +87,7 @@ impl Env {
             smtp: &NoSmtp,
             push: &self.push,
             dav: Some(&self.dav),
+            gal: &rustsync::gal::Cache::default(),
         };
         match handlers::dispatch(&ctx, backends, Some(body))
             .await
