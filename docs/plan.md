@@ -20,7 +20,7 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    loop detection (broken-message skipping, Ping/Sync/FolderSync process loops) (PR #11);
    benchmark against Z-Push 2.7.7 ([benchmark.md](benchmark.md)): about a tenth of the
    memory per waiting device, no CPU while waiting, new mail in 0.5 s instead of up to 30 s.
-5. **Contacts and calendar** *(in progress)*: CardDAV and CalDAV sync, recurrence, time zones,
+5. **Contacts and calendar** *(done)*: CardDAV and CalDAV sync, recurrence, time zones,
    MeetingResponse. Done: contacts. A DAV client for Radicale (discovery from
    `current-user-principal`, a default address book for users who have none, ctag,
    ETag listings, multiget, conditional PUT/DELETE); vCard 2.1/3.0/4.0 parsing with
@@ -33,6 +33,10 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    attendees, reminders and FilterType ranges; the 16.x rules Z-Push lacks (date-only
    all-day items, airsyncbase Location, InstanceId changes and deletes, server UIDs,
    ClientUid de-duplication, ghosted Changes); a default calendar for users who have
-   none. Next: MeetingResponse.
+   none (PR #14). Meetings: invitations in mail get their meeting message class and
+   `MeetingRequest` (GlobalObjId in the vCal-Uid form, calendar:UID in 16.x);
+   MeetingResponse from mail or from the calendar stores the user's answer in the
+   default calendar (the invitation mail is kept); 16.x sends the reply to the
+   organizer (SendResponse) and the organizer's REQUEST/CANCEL messages to attendees.
 6. **Extras**: Search, Settings, Find (16.1).
 7. **Deployment**: ISPConfig vhost snippet, systemd unit, fail2ban filter, install guide.

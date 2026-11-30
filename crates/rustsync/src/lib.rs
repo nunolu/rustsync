@@ -15,6 +15,7 @@ pub mod http;
 pub mod imap;
 pub mod loopdetect;
 pub mod mail;
+pub mod meeting;
 pub mod push;
 pub mod recur;
 pub mod smtp;

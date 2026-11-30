@@ -135,10 +135,19 @@ impl Run<'_> {
         };
         match msg {
             Ok(Some(msg)) => {
+                let zone = self
+                    .backends
+                    .dav
+                    .map_or_else(crate::tz::Zone::utc, crate::dav::DavStore::zone);
                 let render = Rendering {
                     prefs: &opts.body_prefs,
                     ios: Rendering::is_ios(&self.ctx.device_type),
                     collection_id: &collection,
+                    meetings: Some(crate::mail::Meetings::new(
+                        self.ctx,
+                        &zone,
+                        &opts.body_prefs,
+                    )),
                 };
                 let mut props = el(io::PROPERTIES);
                 props.children = mail::application_data(&msg, render).children;

@@ -44,7 +44,7 @@ fn el(tag: u8, v: impl Into<String>) -> Element {
 }
 
 /// `2026-11-30T09:00:00.000Z` for an instant.
-fn iso(ts: Timestamp) -> String {
+pub(crate) fn iso(ts: Timestamp) -> String {
     iso_local(Zone::utc().to_datetime(ts))
 }
 

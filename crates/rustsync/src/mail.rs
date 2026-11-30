@@ -64,6 +64,39 @@ pub struct Rendering<'a> {
     pub ios: bool,
     /// Collection the message is in, for attachment file references.
     pub collection_id: &'a str,
+    /// How to show meeting invitations; `None` shows them as plain mail.
+    pub meetings: Option<Meetings<'a>>,
+}
+
+/// What showing a meeting invitation needs.
+#[derive(Debug, Clone, Copy)]
+pub struct Meetings<'a> {
+    /// The calendar conversion settings.
+    pub calendar: crate::event::Options<'a>,
+    /// Whether the device knows `email2:MeetingMessageType` (14.1 and
+    /// later).
+    pub message_type: bool,
+}
+
+impl<'a> Meetings<'a> {
+    /// The settings for a request.
+    #[must_use]
+    pub fn new(
+        ctx: &'a crate::handlers::Context,
+        zone: &'a crate::tz::Zone,
+        prefs: &'a [BodyPreference],
+    ) -> Self {
+        use rustsync_eas::ProtocolVersion as V;
+        Self {
+            calendar: crate::event::Options {
+                v16: ctx.version >= V::V16_0,
+                user: &ctx.credentials.user,
+                zone,
+                prefs,
+            },
+            message_type: ctx.version >= V::V14_1,
+        }
+    }
 }
 
 impl Rendering<'_> {
@@ -162,16 +195,25 @@ pub fn application_data(msg: &RawMessage, render: Rendering<'_>) -> Element {
     }
     data = data
         .with(text(em::PAGE, em::IMPORTANCE, importance(&m)))
-        .with(text(em::PAGE, em::READ, read(msg.flags)))
-        .with(text(
-            em::PAGE,
-            em::MESSAGE_CLASS,
-            match smime {
-                Smime::None => "IPM.Note",
-                Smime::Signed => "IPM.Note.SMIME.MultipartSigned",
-                Smime::Encrypted => "IPM.Note.SMIME",
-            },
-        ));
+        .with(text(em::PAGE, em::READ, read(msg.flags)));
+    let invitation = match (smime, render.meetings) {
+        (Smime::None, Some(mt)) => crate::meeting::invitation(&msg.raw).map(|i| (i, mt)),
+        _ => None,
+    };
+    let class = match (&invitation, smime) {
+        (Some((inv, _)), _) => crate::meeting::message_class(inv),
+        (None, Smime::None) => "IPM.Note",
+        (None, Smime::Signed) => "IPM.Note.SMIME.MultipartSigned",
+        (None, Smime::Encrypted) => "IPM.Note.SMIME",
+    };
+    data = data.with(text(em::PAGE, em::MESSAGE_CLASS, class));
+    if let Some((inv, mt)) = &invitation
+        && crate::meeting::wants_meeting_request(inv)
+        && let Some(mr) =
+            crate::event::meeting_request(&inv.cal, mt.message_type.then_some(1), &mt.calendar)
+    {
+        data = data.with(mr);
+    }
     if let Some(r) = reply_to.as_deref().filter(|v| !v.is_empty()) {
         data = data.with(text(em::PAGE, em::REPLY_TO, r));
     }
@@ -645,6 +687,118 @@ Content-Type: text/html; charset=utf-8\r\n\
         e.elements().map(|c| (c.page, c.tag)).collect()
     }
 
+    const INVITE: &str = "From: rui@example.org\r\nTo: nuno@example.org\r\nSubject: Planning\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nCome along.\r\n\
+--b\r\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n\
+BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
+BEGIN:VTIMEZONE\r\nTZID:Europe/Luxembourg\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n\
+END:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\n\
+END:DAYLIGHT\r\nEND:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\nUID:plan-1@example.org\r\nDTSTAMP:20261130T090000Z\r\n\
+DTSTART;TZID=Europe/Luxembourg:20261202T100000\r\n\
+DTEND;TZID=Europe/Luxembourg:20261202T110000\r\nSUMMARY:Planning\r\nLOCATION:Room 4\r\n\
+RRULE:FREQ=WEEKLY;COUNT=4\r\nCLASS:PRIVATE\r\n\
+ORGANIZER;CN=Rui:mailto:rui@example.org\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:nuno@example.org\r\n\
+BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n\
+BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n--b--\r\n";
+
+    #[test]
+    fn invitations_carry_a_meeting_request() {
+        use rustsync_eas::codepage::calendar as cal;
+        let prefs = [pref(body_type::PLAIN, None)];
+        let zone = crate::tz::Zone::utc();
+        let render = |v16: bool| Rendering {
+            prefs: &prefs,
+            ios: false,
+            collection_id: "5",
+            meetings: Some(super::Meetings {
+                calendar: crate::event::Options {
+                    v16,
+                    user: "nuno@example.org",
+                    zone: &zone,
+                    prefs: &prefs,
+                },
+                message_type: true,
+            }),
+        };
+        let d = application_data(&raw(INVITE, 0), render(false));
+        assert_eq!(
+            get(&d, em::PAGE, em::MESSAGE_CLASS).as_deref(),
+            Some("IPM.Schedule.Meeting.Request")
+        );
+        let m = d.child(em::PAGE, em::MEETING_REQUEST).unwrap();
+        assert_eq!(
+            tags(m),
+            [
+                (em::PAGE, em::ALL_DAY_EVENT),
+                (em::PAGE, em::START_TIME),
+                (em::PAGE, em::DT_STAMP),
+                (em::PAGE, em::END_TIME),
+                (em::PAGE, em::INSTANCE_TYPE),
+                (em::PAGE, em::LOCATION),
+                (em::PAGE, em::ORGANIZER),
+                (em::PAGE, em::REMINDER),
+                (em::PAGE, em::RESPONSE_REQUESTED),
+                (em::PAGE, em::RECURRENCES),
+                (em::PAGE, em::SENSITIVITY),
+                (em::PAGE, em::BUSY_STATUS),
+                (em::PAGE, em::TIME_ZONE),
+                (em::PAGE, em::GLOBAL_OBJ_ID),
+                (em::PAGE, em::DISALLOW_NEW_TIME_PROPOSAL),
+                (em2::PAGE, em2::MEETING_MESSAGE_TYPE),
+            ]
+        );
+        assert_eq!(
+            get(m, em::PAGE, em::START_TIME).as_deref(),
+            Some("2026-12-02T09:00:00.000Z")
+        );
+        assert_eq!(get(m, em::PAGE, em::INSTANCE_TYPE).as_deref(), Some("1"));
+        assert_eq!(get(m, em::PAGE, em::REMINDER).as_deref(), Some("300"));
+        assert_eq!(get(m, em::PAGE, em::SENSITIVITY).as_deref(), Some("2"));
+        assert_eq!(
+            get(m, em::PAGE, em::ORGANIZER).as_deref(),
+            Some("rui@example.org")
+        );
+        let rec = m
+            .child(em::PAGE, em::RECURRENCES)
+            .and_then(|r| r.child(em::PAGE, em::RECURRENCE))
+            .unwrap();
+        assert_eq!(get(rec, em::PAGE, em::OCCURRENCES).as_deref(), Some("4"));
+        assert_eq!(get(rec, em::PAGE, em::INTERVAL).as_deref(), Some("1"));
+        let goid = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            get(m, em::PAGE, em::GLOBAL_OBJ_ID).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&goid[..4], &[4, 0, 0, 0]);
+        assert!(goid.ends_with(b"vCal-Uid\x01\x00\x00\x00plan-1@example.org\x00"));
+
+        // 16.x: calendar:UID and airsyncbase:Location instead.
+        let d = application_data(&raw(INVITE, 0), render(true));
+        let m = d.child(em::PAGE, em::MEETING_REQUEST).unwrap();
+        assert!(m.child(em::PAGE, em::GLOBAL_OBJ_ID).is_none());
+        assert!(m.child(asb::PAGE, asb::LOCATION).is_some());
+        assert_eq!(
+            get(m, cal::PAGE, cal::UID).as_deref(),
+            Some("plan-1@example.org")
+        );
+
+        // Without meeting support it is plain mail.
+        let mut plain = render(false);
+        plain.meetings = None;
+        let d = application_data(&raw(INVITE, 0), plain);
+        assert_eq!(
+            get(&d, em::PAGE, em::MESSAGE_CLASS).as_deref(),
+            Some("IPM.Note")
+        );
+        assert!(d.child(em::PAGE, em::MEETING_REQUEST).is_none());
+    }
+
     #[test]
     fn headers_and_field_order() {
         let prefs = [pref(body_type::HTML, Some(32_768))];
@@ -654,6 +808,7 @@ Content-Type: text/html; charset=utf-8\r\n\
                 prefs: &prefs,
                 ios: false,
                 collection_id: "5",
+                meetings: None,
             },
         );
         assert_eq!(
@@ -705,6 +860,7 @@ Content-Type: text/html; charset=utf-8\r\n\
                 prefs: &prefs,
                 ios: false,
                 collection_id: "5",
+                meetings: None,
             },
         );
         let b = d.child(asb::PAGE, asb::BODY).unwrap();
@@ -722,6 +878,7 @@ Content-Type: text/html; charset=utf-8\r\n\
                 prefs: &prefs,
                 ios: true,
                 collection_id: "5",
+                meetings: None,
             },
         );
         let b = d.child(asb::PAGE, asb::BODY).unwrap();
@@ -749,6 +906,7 @@ Content-Type: text/html; charset=utf-8\r\n\
                 prefs: &prefs,
                 ios: false,
                 collection_id: "5",
+                meetings: None,
             },
         );
         let b = d.child(asb::PAGE, asb::BODY).unwrap();
@@ -780,6 +938,7 @@ Content-Type: text/html; charset=utf-8\r\n\
                 prefs: &prefs,
                 ios: false,
                 collection_id: "5",
+                meetings: None,
             },
         );
         let data = d
@@ -807,6 +966,7 @@ Content-Type: text/html; charset=utf-8\r\n\
                     prefs: &[],
                     ios: true,
                     collection_id: "5",
+                    meetings: None,
                 },
             );
             rustsync_wbxml::encode(&d).unwrap();
@@ -866,6 +1026,7 @@ JVBERi0xLjQK\r\n\
                 prefs: &[],
                 ios: false,
                 collection_id: "9",
+                meetings: None,
             },
         );
         let order: Vec<u8> = d

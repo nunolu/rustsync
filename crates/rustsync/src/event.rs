@@ -76,7 +76,7 @@ fn vtimezones(cal: &Component) -> Vec<&Component> {
 }
 
 /// The series (or single event) and its overrides.
-fn split(cal: &Component) -> (Option<&Component>, Vec<&Component>) {
+pub(crate) fn split(cal: &Component) -> (Option<&Component>, Vec<&Component>) {
     let events: Vec<&Component> = cal.children_named("VEVENT").collect();
     let master = events
         .iter()
@@ -193,21 +193,24 @@ fn times(ev: &Component, vtz: &[&Component], default: &Zone) -> Option<Times> {
     })
 }
 
-/// The device form of a time.
-fn device_time(w: &When, all_day: bool, o: &Options<'_>) -> String {
+/// The instant the device sees for a time: all-day items are midnight
+/// UTC in 16.x and midnight in the user's zone before.
+fn device_ts(w: &When, all_day: bool, o: &Options<'_>) -> Timestamp {
     if all_day {
         let d = w.time.date(&w.zone);
-        if o.v16 {
-            format!("{}T000000Z", ical_date(d))
-        } else {
-            compact(o.zone.to_timestamp(d.to_datetime(Time::midnight())))
-        }
+        let zone = if o.v16 { &Zone::utc() } else { o.zone };
+        zone.to_timestamp(d.to_datetime(Time::midnight()))
     } else {
-        compact(w.ts())
+        w.ts()
     }
 }
 
-fn mailto(v: &str) -> String {
+/// The device form of a time.
+fn device_time(w: &When, all_day: bool, o: &Options<'_>) -> String {
+    compact(device_ts(w, all_day, o))
+}
+
+pub(crate) fn mailto(v: &str) -> String {
     let v = v.trim();
     v.get(..7)
         .filter(|p| p.eq_ignore_ascii_case("mailto:"))
@@ -298,12 +301,12 @@ fn reminder(ev: &Component, start: Timestamp, end: Timestamp) -> Option<u32> {
 }
 
 /// The user's own attendee entry.
-fn own_attendee<'a>(ev: &'a Component, user: &str) -> Option<&'a Property> {
+pub(crate) fn own_attendee<'a>(ev: &'a Component, user: &str) -> Option<&'a Property> {
     ev.props_named("ATTENDEE")
         .find(|a| mailto(&a.value).eq_ignore_ascii_case(user))
 }
 
-fn organizer(ev: &Component) -> Option<(String, Option<String>)> {
+pub(crate) fn organizer(ev: &Component) -> Option<(String, Option<String>)> {
     let p = ev.prop("ORGANIZER")?;
     let email = mailto(&p.value);
     (!email.is_empty()).then(|| (email, p.param_value("CN").map(str::to_owned)))
@@ -355,7 +358,7 @@ fn attendees_element(ev: &Component, user: &str) -> Option<Element> {
     any.then_some(out)
 }
 
-fn has_attendees(ev: &Component) -> bool {
+pub(crate) fn has_attendees(ev: &Component) -> bool {
     let org = organizer(ev).map(|(e, _)| e);
     ev.props_named("ATTENDEE").any(|a| {
         let e = mailto(&a.value);
@@ -411,6 +414,36 @@ fn instance_time(w: &When, all_day: bool, o: &Options<'_>) -> String {
     device_time(w, all_day, o)
 }
 
+/// When the event was stamped, now if it says nothing.
+fn dtstamp(ev: &Component) -> Timestamp {
+    ev.prop("DTSTAMP")
+        .or_else(|| ev.prop("LAST-MODIFIED"))
+        .and_then(|p| parse_time(&p.value))
+        .map_or_else(Timestamp::now, |t| t.timestamp(&Zone::utc()))
+}
+
+/// The event's `RRULE` as an ActiveSync pattern.
+fn recurrence(ev: &Component, t: &Times, o: &Options<'_>) -> Option<Recur> {
+    let start_local = match t.start.time {
+        IcalTime::Date(day) => day.to_datetime(Time::midnight()),
+        IcalTime::Local(dt) => dt,
+        IcalTime::Utc(ts) => t.start.zone.to_datetime(ts),
+    };
+    let r = ev.prop("RRULE")?;
+    Recur::from_rrule(&r.value, start_local, |u| {
+        parse_time(u).map(|x| match x {
+            IcalTime::Date(day) => {
+                if o.v16 && t.all_day {
+                    tz::parse_device(&ical_date(day)).unwrap_or_default()
+                } else {
+                    o.zone.to_timestamp(day.to_datetime(Time::midnight()))
+                }
+            }
+            other => other.timestamp(&t.start.zone),
+        })
+    })
+}
+
 /// An iCalendar object as `ApplicationData`; `None` without an event.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -441,12 +474,7 @@ pub fn application_data(cal: &Component, o: &Options<'_>) -> Option<Element> {
         d = d.with(el(c::ORGANIZER_NAME, name.unwrap_or_else(|| email.clone())));
         d = d.with(el(c::ORGANIZER_EMAIL, email));
     }
-    let stamp = ev
-        .prop("DTSTAMP")
-        .or_else(|| ev.prop("LAST-MODIFIED"))
-        .and_then(|p| parse_time(&p.value))
-        .map_or_else(Timestamp::now, |t| t.timestamp(&Zone::utc()));
-    d = d.with(el(c::DT_STAMP, compact(stamp)));
+    d = d.with(el(c::DT_STAMP, compact(dtstamp(ev))));
     d = d.with(el(c::END_TIME, device_time(&t.end, t.all_day, o)));
     if let Some(loc) = ev.text_of("LOCATION").filter(|s| !s.is_empty()) {
         d = d.with(location_element(&loc, o));
@@ -470,27 +498,7 @@ pub fn application_data(cal: &Component, o: &Options<'_>) -> Option<Element> {
     if !cats.is_empty() {
         d = d.with(categories_element(&cats));
     }
-    let start_local = t.start.zone.to_datetime(start_ts);
-    let start_local = match t.start.time {
-        IcalTime::Date(day) => day.to_datetime(Time::midnight()),
-        IcalTime::Local(dt) => dt,
-        IcalTime::Utc(_) => start_local,
-    };
-    let recur = ev.prop("RRULE").and_then(|r| {
-        Recur::from_rrule(&r.value, start_local, |u| {
-            parse_time(u).map(|x| match x {
-                IcalTime::Date(day) => {
-                    if o.v16 && t.all_day {
-                        tz::parse_device(&ical_date(day)).unwrap_or_default()
-                    } else {
-                        o.zone.to_timestamp(day.to_datetime(Time::midnight()))
-                    }
-                }
-                other => other.timestamp(&t.start.zone),
-            })
-        })
-    });
-    if let Some(r) = &recur {
+    if let Some(r) = &recurrence(ev, &t, o) {
         let until = r.until.map(|u| {
             if t.all_day && o.v16 {
                 format!("{}T000000Z", ical_date(Zone::utc().to_datetime(u).date()))
@@ -526,6 +534,157 @@ pub fn application_data(cal: &Component, o: &Options<'_>) -> Option<Element> {
         d = d.with(el(c::DISALLOW_NEW_TIME_PROPOSAL, "1"));
     }
     Some(d)
+}
+
+/// The `GlobalObjId` of a UID: the "vCal-Uid" form of MS-ASEMAIL 2.2.2.37
+/// (MS-OXOCAL 2.2.1.27), which clients turn back into the UID.
+#[must_use]
+pub fn global_obj_id(uid: &str) -> String {
+    use base64::Engine as _;
+    const CLASS_ID: [u8; 16] = [
+        0x04, 0x00, 0x00, 0x00, 0x82, 0x00, 0xE0, 0x00, 0x74, 0xC5, 0xB7, 0x10, 0x1A, 0x82, 0xE0,
+        0x08,
+    ];
+    let mut data = b"vCal-Uid\x01\x00\x00\x00".to_vec();
+    data.extend_from_slice(uid.replace('\0', "").as_bytes());
+    data.push(0);
+    let mut out = CLASS_ID.to_vec();
+    // Instance date, creation time, reserved: all zero.
+    out.extend_from_slice(&[0; 4 + 8 + 8]);
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&data);
+    base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+/// What kind of item an invitation is for (MS-ASEMAIL 2.2.2.39).
+fn instance_type(ev: &Component) -> u8 {
+    if ev.prop("RRULE").is_some() {
+        1
+    } else if ev.prop("RECURRENCE-ID").is_some() {
+        2
+    } else {
+        0
+    }
+}
+
+/// The `email:MeetingRequest` of an invitation (MS-ASEMAIL 2.2.2.48), in
+/// schema order. `message_type` is `email2:MeetingMessageType`, which only
+/// 14.1 and later know.
+///
+/// Ported from Z-Push 2.7.7 `backend/imap/mime_calendar.php`
+/// (`parse_meeting_calendar`) and `lib/syncobjects/syncmeetingrequest.php`:
+/// sensitivity 0 and busy 2 when the invitation says nothing, the smallest
+/// reminder, `InstanceType` from `RRULE` and `RECURRENCE-ID`. Unlike
+/// Z-Push, `GlobalObjId` is the encoded form the protocol defines rather
+/// than the bare UID, and 16.x gets `calendar:UID` and
+/// `airsyncbase:Location` instead of `GlobalObjId` and `email:Location`.
+#[must_use]
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+pub fn meeting_request(
+    cal: &Component,
+    message_type: Option<u8>,
+    o: &Options<'_>,
+) -> Option<Element> {
+    use rustsync_eas::codepage::{email as em, email2 as em2};
+    let e = |tag: u8, v: String| Element::new(em::PAGE, tag).with(v.replace('\0', ""));
+    let vtz = vtimezones(cal);
+    let (Some(ev), _) = split(cal) else {
+        return None;
+    };
+    let t = times(ev, &vtz, o.zone)?;
+    let iso = crate::task::iso;
+    let mut m = Element::new(em::PAGE, em::MEETING_REQUEST)
+        .with(e(
+            em::ALL_DAY_EVENT,
+            if t.all_day { "1" } else { "0" }.into(),
+        ))
+        .with(e(em::START_TIME, iso(device_ts(&t.start, t.all_day, o))))
+        .with(e(em::DT_STAMP, iso(dtstamp(ev))))
+        .with(e(em::END_TIME, iso(device_ts(&t.end, t.all_day, o))))
+        .with(e(em::INSTANCE_TYPE, instance_type(ev).to_string()));
+    if let Some(loc) = ev.text_of("LOCATION").filter(|s| !s.is_empty()) {
+        m = m.with(if o.v16 {
+            location_element(&loc, o)
+        } else {
+            e(em::LOCATION, loc)
+        });
+    }
+    if let Some((email, _)) = organizer(ev) {
+        m = m.with(e(em::ORGANIZER, email));
+    }
+    if let Some(w) = ev
+        .prop("RECURRENCE-ID")
+        .and_then(|p| When::read(p, &vtz, &t.start.zone))
+    {
+        m = m.with(e(em::RECURRENCE_ID, iso(device_ts(&w, t.all_day, o))));
+    }
+    let reminder = ev
+        .children_named("VALARM")
+        .filter_map(|a| {
+            let one = Component {
+                children: vec![a.clone()],
+                ..Component::new("VEVENT")
+            };
+            reminder(&one, t.start.ts(), t.end.ts())
+        })
+        .min();
+    if let Some(r) = reminder {
+        m = m.with(e(em::REMINDER, (u64::from(r) * 60).to_string()));
+    }
+    let rsvp = own_attendee(ev, o.user)
+        .and_then(|a| a.param_value("RSVP"))
+        .is_none_or(|v| !v.eq_ignore_ascii_case("FALSE"));
+    m = m.with(e(
+        em::RESPONSE_REQUESTED,
+        if rsvp { "1" } else { "0" }.into(),
+    ));
+    if let Some(r) = recurrence(ev, &t, o) {
+        // MS-ASEMAIL 2.2.2.62: a sequence, Interval required.
+        let mut x = Element::new(em::PAGE, em::RECURRENCE)
+            .with(e(em::TYPE, r.kind.to_string()))
+            .with(e(em::INTERVAL, r.interval.unwrap_or(1).to_string()));
+        if let Some(u) = r.until.filter(|_| r.occurrences.is_none()) {
+            x = x.with(e(em::UNTIL, compact(u)));
+        }
+        let fields = [
+            (em::OCCURRENCES, r.occurrences),
+            (em::WEEK_OF_MONTH, r.week_of_month.map(u32::from)),
+            (em::DAY_OF_MONTH, r.day_of_month.map(u32::from)),
+            (em::DAY_OF_WEEK, r.day_of_week.map(u32::from)),
+            (em::MONTH_OF_YEAR, r.month_of_year.map(u32::from)),
+        ];
+        for (tag, v) in fields {
+            if let Some(v) = v {
+                x = x.with(e(tag, v.to_string()));
+            }
+        }
+        m = m.with(Element::new(em::PAGE, em::RECURRENCES).with(x));
+    }
+    m = m
+        .with(e(em::SENSITIVITY, sensitivity(ev).unwrap_or(0).to_string()))
+        .with(e(em::BUSY_STATUS, busy_status(ev).to_string()));
+    let zone = if t.all_day { o.zone } else { &t.start.zone };
+    let year = zone.to_datetime(t.start.ts()).year();
+    m = m.with(e(em::TIME_ZONE, zone.rule(year).to_blob()));
+    let uid = ev.text_of("UID").unwrap_or_default();
+    if !o.v16 {
+        m = m.with(e(em::GLOBAL_OBJ_ID, global_obj_id(&uid)));
+    }
+    let disallow = ev
+        .text_of("X-MICROSOFT-DISALLOW-COUNTER")
+        .is_some_and(|v| v.eq_ignore_ascii_case("TRUE"));
+    m = m.with(e(
+        em::DISALLOW_NEW_TIME_PROPOSAL,
+        if disallow { "1" } else { "0" }.into(),
+    ));
+    if let Some(mt) = message_type {
+        m = m.with(Element::new(em2::PAGE, em2::MEETING_MESSAGE_TYPE).with(mt.to_string()));
+    }
+    if o.v16 {
+        m = m.with(el(c::UID, uid));
+    }
+    Some(m)
 }
 
 /// `Exceptions` of a series: `EXDATE`s and overrides.

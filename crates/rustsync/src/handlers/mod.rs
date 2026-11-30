@@ -3,6 +3,7 @@
 pub mod foldersync;
 pub mod getitemestimate;
 pub mod itemoperations;
+pub mod meetingresponse;
 pub mod moveitems;
 pub mod ping;
 pub mod provision;
@@ -139,6 +140,7 @@ pub async fn dispatch(
         Command::MoveItems => moveitems::handle(ctx, backends, body).await,
         Command::GetItemEstimate => getitemestimate::handle(ctx, backends, body).await,
         Command::Ping => ping::handle(ctx, backends, body).await,
+        Command::MeetingResponse => meetingresponse::handle(ctx, backends, body).await,
         _ => Ok(Reply::NotImplemented),
     }
 }

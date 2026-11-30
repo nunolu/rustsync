@@ -370,7 +370,7 @@ fn base64_lines(data: &[u8]) -> String {
 }
 
 /// 16 random bytes as hex, for boundaries and Message-IDs.
-fn token() -> String {
+pub(crate) fn token() -> String {
     let mut bytes = [0u8; 16];
     if getrandom::fill(&mut bytes).is_err() {
         // Uniqueness, not secrecy, matters here.

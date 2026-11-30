@@ -512,6 +512,7 @@ impl Run<'_> {
     }
 
     /// Applies device commands and collects server changes into `st`.
+    #[allow(clippy::too_many_lines)]
     async fn sync(
         &mut self,
         req: &CollectionRequest,
@@ -520,10 +521,15 @@ impl Run<'_> {
         st: &mut CollectionState,
     ) -> Result<Synced, ImapError> {
         let render_prefs = st.options.body_prefs.clone();
+        let zone = self
+            .backends
+            .dav
+            .map_or_else(crate::tz::Zone::utc, crate::dav::DavStore::zone);
         let render = Rendering {
             prefs: &render_prefs,
             ios: Rendering::is_ios(&self.ctx.device_type),
             collection_id: &req.collection_id,
+            meetings: Some(crate::mail::Meetings::new(self.ctx, &zone, &render_prefs)),
         };
         let mut responses = Vec::new();
         let mut applied = false;

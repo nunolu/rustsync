@@ -9,7 +9,9 @@
 use libfuzzer_sys::fuzz_target;
 use rustsync::compose::{Kind, compose};
 use rustsync::imap::{Flags, RawMessage};
-use rustsync::mail::{BodyPreference, Rendering, application_data, body_type};
+use rustsync::event;
+use rustsync::mail::{BodyPreference, Meetings, Rendering, application_data, body_type};
+use rustsync::tz::Zone;
 
 fuzz_target!(|data: &[u8]| {
     // The first byte picks flags and body preferences, the rest is the message.
@@ -29,7 +31,31 @@ fuzz_target!(|data: &[u8]| {
         all_or_none: sel & 0x40 != 0,
         preview: Some(u32::from(sel)),
     }];
-    let doc = application_data(&msg, Rendering { prefs: &prefs, ios: sel & 0x80 != 0, collection_id: "5" });
+    // Invitations are read in every message, as 14.x or 16.x.
+    let zone = Zone::utc();
+    let meetings = Meetings {
+        calendar: event::Options {
+            v16: sel & 0x20 != 0,
+            user: "user@example.org",
+            zone: &zone,
+            prefs: &prefs,
+        },
+        message_type: true,
+    };
+    let render = Rendering {
+        prefs: &prefs,
+        ios: sel & 0x80 != 0,
+        collection_id: "5",
+        meetings: Some(meetings),
+    };
+    let doc = application_data(&msg, render);
+    if let Some(inv) = rustsync::meeting::invitation(raw) {
+        for response in 1..=3 {
+            let _ = rustsync::meeting::stored_copy(&inv.cal, response, "user@example.org");
+            let _ = rustsync::meeting::reply(&inv.cal, response, "user@example.org");
+        }
+        let _ = rustsync::meeting::organizer_messages(None, Some(&inv.cal), "user@example.org");
+    }
     let bytes = rustsync_wbxml::encode(&doc).expect("encodes");
     rustsync_wbxml::decode(&bytes).expect("decodes");
     // Every listed attachment must resolve.

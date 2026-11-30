@@ -25,7 +25,7 @@ use super::{CollectionRequest, DeviceCommand, Run, SyncOptions, el, el_with, sta
 use crate::dav::{Collection, DavError, Kind, Object, Resource, TimeRange, new_name};
 use crate::handlers::HandlerError;
 use crate::vobject;
-use crate::{contact, event, task};
+use crate::{contact, event, meeting, task};
 
 /// One item on the device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +359,8 @@ impl Run<'_> {
 
         let mut responses = Vec::new();
         let mut applied = false;
+        // 16.x: invitations the user's changes call for (MS-ASCAL 3.1.4.4).
+        let mut outgoing = Vec::new();
         for cmd in &req.commands {
             match cmd {
                 DeviceCommand::Add { client_id, data } => {
@@ -378,7 +380,9 @@ impl Run<'_> {
                         (status::SUCCESS, Some(*id), None)
                     } else {
                         match data {
-                            Some(d) => Self::dav_add(dav, login, coll, d, st, &o).await?,
+                            Some(d) => {
+                                Self::dav_add(dav, login, coll, d, st, &o, &mut outgoing).await?
+                            }
                             None => (status::PROTOCOL_ERROR, None, None),
                         }
                     };
@@ -413,7 +417,8 @@ impl Run<'_> {
                         (Some(_), None, _) | (Some(_), _, Some(None)) => status::PROTOCOL_ERROR,
                         (Some(id), Some(d), instance) => {
                             let edit = Edit::Change(d, instance.flatten());
-                            Self::dav_change(dav, login, coll, id, edit, st, &o).await?
+                            Self::dav_change(dav, login, coll, id, edit, st, &o, &mut outgoing)
+                                .await?
                         }
                     };
                     if code != status::SUCCESS {
@@ -452,6 +457,7 @@ impl Run<'_> {
                                     Edit::DeleteInstance(at),
                                     st,
                                     &o,
+                                    &mut outgoing,
                                 )
                                 .await?
                             }
@@ -463,6 +469,18 @@ impl Run<'_> {
                         continue;
                     }
                     if let Some(item) = st.items.get(&id) {
+                        if invites(coll, &o) {
+                            let old = dav
+                                .fetch(login, coll, std::slice::from_ref(&item.href))
+                                .await?
+                                .pop()
+                                .and_then(|obj| vobject::parse(&obj.data).ok());
+                            outgoing.extend(meeting::organizer_messages(
+                                old.as_ref(),
+                                None,
+                                o.user,
+                            ));
+                        }
                         dav.delete(login, &item.href, None).await?;
                     }
                     st.items.remove(&id);
@@ -486,6 +504,8 @@ impl Run<'_> {
                 }
             }
         }
+
+        self.send_invitations(outgoing).await;
 
         let get_changes = req.get_changes.unwrap_or(req.commands.is_empty());
         let mut commands = Vec::new();
@@ -595,6 +615,7 @@ impl Run<'_> {
         data: &Element,
         st: &mut DavState,
         o: &event::Options<'_>,
+        outgoing: &mut Vec<meeting::Outgoing>,
     ) -> Result<(&'static str, Option<u32>, Option<String>), Failure> {
         let by_uid = name_from_uid(coll.kind, data);
         let name = by_uid.clone().unwrap_or_else(|| new_name(coll.kind));
@@ -615,11 +636,17 @@ impl Run<'_> {
             }
             Err(e) => return Err(e.into()),
         };
+        if invites(coll, o)
+            && let Ok(new) = vobject::parse(&w.body)
+        {
+            outgoing.extend(meeting::organizer_messages(None, Some(&new), o.user));
+        }
         let id = st.allocate();
         st.items.insert(id, DavItem { href, etag });
         Ok((status::SUCCESS, Some(id), w.uid))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dav_change(
         dav: &dyn crate::dav::DavStore,
         login: crate::dav::Login<'_>,
@@ -628,6 +655,7 @@ impl Run<'_> {
         edit: Edit<'_>,
         st: &mut DavState,
         o: &event::Options<'_>,
+        outgoing: &mut Vec<meeting::Outgoing>,
     ) -> Result<&'static str, Failure> {
         let Some(item) = st.items.get(&id).cloned() else {
             return Ok(status::OBJECT_NOT_FOUND);
@@ -667,6 +695,15 @@ impl Run<'_> {
             Err(DavError::NotFound) => return Ok(status::OBJECT_NOT_FOUND),
             Err(e) => return Err(e.into()),
         };
+        if invites(coll, o)
+            && let (Ok(before), Ok(after)) = (vobject::parse(&old.data), vobject::parse(&body))
+        {
+            outgoing.extend(meeting::organizer_messages(
+                Some(&before),
+                Some(&after),
+                o.user,
+            ));
+        }
         st.items.insert(
             id,
             DavItem {
@@ -676,6 +713,48 @@ impl Run<'_> {
         );
         st.broken.remove(&id);
         Ok(status::SUCCESS)
+    }
+}
+
+/// Whether the server sends the user's meeting invitations: 16.x
+/// calendars (MS-ASCAL 3.1.4.4).
+fn invites(coll: &Collection, o: &event::Options<'_>) -> bool {
+    o.v16 && coll.kind == Kind::Calendar
+}
+
+impl Run<'_> {
+    /// Sends invitations and cancellations over SMTP. A failure is logged:
+    /// the calendar change itself has been made.
+    async fn send_invitations(&mut self, outgoing: Vec<meeting::Outgoing>) {
+        let c = &self.ctx.credentials;
+        for msg in outgoing {
+            let summary = meeting::summary(&msg.cal);
+            let subject = meeting::subject(msg.method, None, &summary);
+            let text = if msg.method == "CANCEL" {
+                format!("This meeting has been canceled: {summary}\r\n")
+            } else {
+                let desc = crate::event::split(&msg.cal)
+                    .0
+                    .and_then(|e| e.text_of("DESCRIPTION"))
+                    .map(|d| crate::vobject::unescape(&d))
+                    .unwrap_or_default();
+                format!("{summary}\r\n\r\n{desc}")
+            };
+            let Some((envelope, raw)) = meeting::message(&msg, &c.user, &subject, &text) else {
+                continue;
+            };
+            match self
+                .backends
+                .smtp
+                .submit(&c.user, &c.password, &envelope, &raw)
+                .await
+            {
+                Ok(()) => tracing::info!(user = %self.ctx.device.user, method = msg.method,
+                    recipients = envelope.to.len(), "meeting message sent"),
+                Err(e) => tracing::error!(user = %self.ctx.device.user, method = msg.method,
+                    "meeting message not sent: {e}"),
+            }
+        }
     }
 }
 
@@ -754,6 +833,7 @@ mod tests {
         state: StateStore,
         mail: FakeMail,
         dav: FakeDav,
+        smtp: crate::smtp::fake::FakeSmtp,
         push: crate::push::Push,
         id: String,
     }
@@ -769,6 +849,7 @@ mod tests {
             state,
             mail: FakeMail::with_mailboxes(&[("INBOX", None)]),
             dav: FakeDav::with_addressbook(),
+            smtp: crate::smtp::fake::FakeSmtp::default(),
             push: crate::push::Push::new(crate::config::PushConfig::default()),
             id: ids[&key].to_string(),
         }
@@ -802,7 +883,7 @@ mod tests {
         let backends = Backends {
             state: &env.state,
             mail: &env.mail,
-            smtp: &crate::smtp::fake::NoSubmission,
+            smtp: &env.smtp,
             push: &env.push,
             dav: Some(&env.dav),
         };
@@ -1038,6 +1119,7 @@ mod tests {
             state,
             mail: FakeMail::with_mailboxes(&[("INBOX", None)]),
             dav: FakeDav::with_calendar(),
+            smtp: crate::smtp::fake::FakeSmtp::default(),
             push: crate::push::Push::new(crate::config::PushConfig::default()),
             id: ids[&cal].to_string(),
         };
@@ -1170,6 +1252,72 @@ mod tests {
             .unwrap();
         assert_eq!(get(resp, s::STATUS), "4");
         assert!(resp.child(asb::PAGE, asb::INSTANCE_ID).is_some());
+    }
+
+    #[tokio::test]
+    async fn organizers_send_invitations_in_16() {
+        use rustsync_eas::codepage::calendar as cal;
+        let (env, _) = calendar_env().await;
+        let r = sync(&env, request(&env, "0", vec![])).await;
+        let r = sync(&env, request(&env, &get(&r, s::SYNC_KEY), vec![])).await;
+        let attendee = |email: &str| {
+            Element::new(cal::PAGE, cal::ATTENDEE)
+                .with(Element::new(cal::PAGE, cal::EMAIL).with(email))
+                .with(Element::new(cal::PAGE, cal::NAME).with("Rui"))
+                .with(Element::new(cal::PAGE, cal::ATTENDEE_TYPE).with("1"))
+        };
+        let data = |start: &str, subject: &str| {
+            Element::new(s::PAGE, s::DATA)
+                .with(Element::new(cal::PAGE, cal::SUBJECT).with(subject))
+                .with(Element::new(cal::PAGE, cal::START_TIME).with(start))
+                .with(Element::new(cal::PAGE, cal::END_TIME).with("20261203T100000Z"))
+                .with(Element::new(cal::PAGE, cal::MEETING_STATUS).with("1"))
+                .with(Element::new(cal::PAGE, cal::ATTENDEES).with(attendee("rui@example.org")))
+                .with(Element::new(cal::PAGE, cal::CLIENT_UID).with("meet-1"))
+        };
+        let add = Element::new(s::PAGE, s::ADD)
+            .with(t(s::CLIENT_ID, "c1"))
+            .with(data("20261203T090000Z", "Review"));
+        let r = sync(&env, request(&env, &get(&r, s::SYNC_KEY), vec![add])).await;
+        let id = get(
+            r.child(s::PAGE, s::RESPONSES)
+                .unwrap()
+                .child(s::PAGE, s::ADD)
+                .unwrap(),
+            s::SERVER_ID,
+        );
+        {
+            let out = env.smtp.outbox();
+            assert_eq!(out.sent.len(), 1);
+            assert_eq!(out.sent[0].0.to, ["rui@example.org"]);
+            let inv = crate::meeting::invitation(&out.sent[0].1).unwrap();
+            assert_eq!(inv.method, "REQUEST");
+            assert_eq!(
+                crate::meeting::organizer_of(&inv.cal).as_deref(),
+                Some("nuno@example.org")
+            );
+        }
+
+        // The same item again sends nothing; a new time sends an update.
+        let same = Element::new(s::PAGE, s::CHANGE)
+            .with(t(s::SERVER_ID, &id))
+            .with(data("20261203T090000Z", "Review"));
+        let r = sync(&env, request(&env, &get(&r, s::SYNC_KEY), vec![same])).await;
+        assert_eq!(env.smtp.outbox().sent.len(), 1);
+        let moved = Element::new(s::PAGE, s::CHANGE)
+            .with(t(s::SERVER_ID, &id))
+            .with(data("20261203T083000Z", "Review"));
+        let r = sync(&env, request(&env, &get(&r, s::SYNC_KEY), vec![moved])).await;
+        assert_eq!(env.smtp.outbox().sent.len(), 2);
+
+        // Deleting it cancels it.
+        let delete = Element::new(s::PAGE, s::DELETE).with(t(s::SERVER_ID, &id));
+        sync(&env, request(&env, &get(&r, s::SYNC_KEY), vec![delete])).await;
+        let out = env.smtp.outbox();
+        assert_eq!(out.sent.len(), 3);
+        let inv = crate::meeting::invitation(&out.sent[2].1).unwrap();
+        assert_eq!(inv.method, "CANCEL");
+        assert!(env.dav.server().objects.is_empty());
     }
 
     #[test]
