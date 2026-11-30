@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 mail-parser = { version = "0.11.9", default-features = false, features = ["full_encoding"] }
+quick-xml = "0.42.0"
 rustsync-eas = { path = "../crates/eas" }
 rustsync-wbxml = { path = "../crates/wbxml" }
 rustsync = { path = "../crates/rustsync" }
@@ -70,6 +71,13 @@ bench = false
 [[bin]]
 name = "sieve_parse"
 path = "fuzz_targets/sieve_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "autodiscover_request"
+path = "fuzz_targets/autodiscover_request.rs"
 test = false
 doc = false
 bench = false

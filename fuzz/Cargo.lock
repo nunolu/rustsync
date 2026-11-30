@@ -1051,6 +1051,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "mail-parser",
+ "quick-xml",
  "rustsync",
  "rustsync-eas",
  "rustsync-wbxml",

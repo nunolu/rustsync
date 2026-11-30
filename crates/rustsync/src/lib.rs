@@ -4,6 +4,7 @@
 //! reach it; `main.rs` only reads the configuration and starts it.
 
 pub mod auth;
+pub mod autodiscover;
 pub mod compose;
 pub mod config;
 pub mod contact;

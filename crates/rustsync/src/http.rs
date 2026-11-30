@@ -47,6 +47,8 @@ pub struct AppState {
     pub gal: Arc<crate::gal::Cache>,
     /// The user's Sieve scripts, if `[sieve]` is set.
     pub sieve: Option<Arc<dyn crate::sieve::ScriptStore>>,
+    /// The public ActiveSync URL for Autodiscover (`[autodiscover] url`).
+    pub autodiscover_url: Option<String>,
 }
 
 /// Content type of ActiveSync request and response bodies.
@@ -57,6 +59,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route(ACTIVESYNC_PATH, any(activesync))
         .route("/microsoft-server-activesync", any(activesync))
+        // Autodiscover paths come in many spellings of case.
+        .fallback(autodiscover)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
 }
@@ -69,8 +73,6 @@ async fn activesync(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    let forwarded = forwarded_for(&headers);
-
     if method != Method::OPTIONS && method != Method::POST {
         return (
             StatusCode::METHOD_NOT_ALLOWED,
@@ -82,13 +84,7 @@ async fn activesync(
     let credentials = match authenticate(&state, &headers).await {
         Ok(c) => c,
         Err(resp) => {
-            if let Some(user) = basic_credentials(&headers).map(|(u, _)| u) {
-                // Stable format for a fail2ban filter.
-                tracing::warn!(
-                    target: "rustsync::auth",
-                    "authentication failed for user={user:?} peer={peer} forwarded_for={forwarded}"
-                );
-            }
+            log_auth_failure(&headers, peer);
             return *resp;
         }
     };
@@ -165,6 +161,150 @@ async fn activesync(
         command,
         handlers::dispatch(&ctx, backends, request.as_ref()).await,
     )
+}
+
+/// Logs a rejected login, in the stable format the fail2ban filter in
+/// `deploy/fail2ban` reads.
+fn log_auth_failure(headers: &HeaderMap, peer: SocketAddr) {
+    let forwarded = forwarded_for(headers);
+    if let Some(user) = basic_credentials(headers).map(|(u, _)| u) {
+        tracing::warn!(
+            target: "rustsync::auth",
+            "authentication failed for user={user:?} peer={peer} forwarded_for={forwarded}"
+        );
+    }
+}
+
+/// Autodiscover, POX (`/autodiscover/autodiscover.xml`) and v2
+/// (`/autodiscover/autodiscover.json/...`), matched without regard to
+/// case; anything else is 404. Ported from Z-Push 2.7.7
+/// `src/autodiscover/autodiscover.php`.
+async fn autodiscover(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path().to_ascii_lowercase();
+    if path == "/autodiscover/autodiscover.xml" {
+        return autodiscover_pox(&state, peer, &parts.method, &parts.headers, body).await;
+    }
+    if path == "/autodiscover/autodiscover.json"
+        || path.starts_with("/autodiscover/autodiscover.json/")
+    {
+        return autodiscover_v2(&state, &parts.method, parts.uri.query(), &parts.headers);
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn autodiscover_pox(
+    state: &AppState,
+    peer: SocketAddr,
+    method: &Method,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    use crate::autodiscover::{AutodiscoverError, MAX_REQUEST, mobilesync_response, parse_request};
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response();
+    }
+    let credentials = match authenticate(state, headers).await {
+        Ok(c) => c,
+        Err(resp) => {
+            log_auth_failure(headers, peer);
+            return *resp;
+        }
+    };
+    // Read the body only once the login is good, and no more of it than
+    // a request can need.
+    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST + 1).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let request = match parse_request(&body) {
+        Ok(r) => r,
+        Err(e @ AutodiscoverError::TooLarge) => {
+            tracing::info!(user = %credentials.user, "{e}");
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        Err(e) => {
+            tracing::info!(user = %credentials.user, "{e}");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
+    if !local_part(&request.email).eq_ignore_ascii_case(local_part(&credentials.user)) {
+        // Z-Push 2.7.7 only warns about this, too.
+        tracing::warn!(
+            user = %credentials.user,
+            "autodiscover for {:?} by a different login",
+            request.email
+        );
+    }
+    let Some(url) = public_url(state, headers) else {
+        tracing::error!("autodiscover: no [autodiscover] url and no Host header");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    tracing::info!(user = %credentials.user, %url, "autodiscover");
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        mobilesync_response(&request.email, &url),
+    )
+        .into_response()
+}
+
+/// Autodiscover v2: `GET .../autodiscover.json/v1.0/<address>?Protocol=ActiveSync`
+/// (or `?Email=<address>&Protocol=ActiveSync`). It is unauthenticated, as
+/// Exchange's is, and tells nothing but the public URL.
+fn autodiscover_v2(
+    state: &AppState,
+    method: &Method,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> Response {
+    use crate::autodiscover::{v2_response, v2_unsupported};
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response();
+    }
+    let protocol = query
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| k.eq_ignore_ascii_case("protocol"))
+        .map_or("", |(_, v)| v);
+    let Some(url) = public_url(state, headers) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let json = [(header::CONTENT_TYPE, "application/json; charset=utf-8")];
+    match v2_response(protocol, &url) {
+        Some(body) => (StatusCode::OK, json, body).into_response(),
+        None => (StatusCode::BAD_REQUEST, json, v2_unsupported(protocol)).into_response(),
+    }
+}
+
+/// The public ActiveSync URL: `[autodiscover] url`, else built from the
+/// proxy's `X-Forwarded-Host` or the `Host` header, as Z-Push 2.7.7 does
+/// without `ZPUSH_HOST`.
+fn public_url(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    if let Some(url) = &state.autodiscover_url {
+        return Some(url.clone());
+    }
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))?
+        .to_str()
+        .ok()?
+        .split(',')
+        .next()?
+        .trim();
+    let valid = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+    valid.then(|| format!("https://{host}{ACTIVESYNC_PATH}"))
+}
+
+fn local_part(address: &str) -> &str {
+    address.split_once('@').map_or(address, |(l, _)| l)
 }
 
 /// Turns a handler's result into the HTTP response.
@@ -406,7 +546,15 @@ mod tests {
     }
 
     fn app() -> axum::Router {
-        router(AppState {
+        app_with(app_state())
+    }
+
+    fn app_with(state: AppState) -> axum::Router {
+        router(state).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+    }
+
+    fn app_state() -> AppState {
+        AppState {
             auth: Arc::new(OnePassword),
             state: StateStore::in_memory().unwrap(),
             mail: Arc::new(FakeMail::with_mailboxes(&[("INBOX", None)])),
@@ -415,8 +563,8 @@ mod tests {
             dav: None,
             gal: Arc::default(),
             sieve: None,
-        })
-        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+            autodiscover_url: None,
+        }
     }
 
     fn basic(user: &str, pw: &str) -> String {
@@ -637,5 +785,155 @@ mod tests {
     async fn get_is_not_allowed() {
         let resp = send(Request::get(ACTIVESYNC_PATH).body(Body::empty()).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    const AUTODISCOVER_REQUEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/requestschema/2006">
+<Request><EMailAddress>nuno@example.org</EMailAddress>
+<AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006</AcceptableResponseSchema>
+</Request></Autodiscover>"#;
+
+    async fn body_text(resp: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn autodiscover_post(path: &str, auth: Option<&str>, body: &str) -> Request<Body> {
+        let mut req = Request::post(path)
+            .header("host", "autodiscover.example.org")
+            .header("content-type", "text/xml");
+        if let Some(a) = auth {
+            req = req.header("authorization", a);
+        }
+        req.body(Body::from(body.to_owned())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn autodiscover_answers_with_the_activesync_url() {
+        for path in [
+            "/autodiscover/autodiscover.xml",
+            "/Autodiscover/Autodiscover.xml",
+            "/AutoDiscover/AutoDiscover.xml",
+        ] {
+            let resp = send(autodiscover_post(
+                path,
+                Some(&basic("nuno@example.org", "pw")),
+                AUTODISCOVER_REQUEST,
+            ))
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let xml = body_text(resp).await;
+            assert!(xml.contains(
+                "<Url>https://autodiscover.example.org/Microsoft-Server-ActiveSync</Url>"
+            ));
+            assert!(xml.contains("<EMailAddress>nuno@example.org</EMailAddress>"));
+        }
+    }
+
+    #[tokio::test]
+    async fn autodiscover_prefers_configured_url_and_forwarded_host() {
+        let mut state = app_state();
+        state.autodiscover_url =
+            Some("https://mail.example.org/Microsoft-Server-ActiveSync".to_owned());
+        let req = autodiscover_post(
+            "/autodiscover/autodiscover.xml",
+            Some(&basic("nuno@example.org", "pw")),
+            AUTODISCOVER_REQUEST,
+        );
+        let resp = app_with(state).oneshot(req).await.unwrap();
+        assert!(body_text(resp).await.contains("https://mail.example.org/"));
+
+        let mut req = autodiscover_post(
+            "/autodiscover/autodiscover.xml",
+            Some(&basic("nuno@example.org", "pw")),
+            AUTODISCOVER_REQUEST,
+        );
+        req.headers_mut()
+            .insert("x-forwarded-host", "mail.example.net".parse().unwrap());
+        let resp = send(req).await;
+        assert!(body_text(resp).await.contains("https://mail.example.net/"));
+    }
+
+    #[tokio::test]
+    async fn autodiscover_requires_auth_and_mobilesync() {
+        let resp = send(autodiscover_post(
+            "/autodiscover/autodiscover.xml",
+            None,
+            AUTODISCOVER_REQUEST,
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().contains_key("www-authenticate"));
+
+        let resp = send(autodiscover_post(
+            "/autodiscover/autodiscover.xml",
+            Some(&basic("nuno@example.org", "nope")),
+            AUTODISCOVER_REQUEST,
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let outlook =
+            AUTODISCOVER_REQUEST.replace("mobilesync/responseschema", "outlook/responseschema");
+        let resp = send(autodiscover_post(
+            "/autodiscover/autodiscover.xml",
+            Some(&basic("nuno@example.org", "pw")),
+            &outlook,
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let big = "x".repeat(crate::autodiscover::MAX_REQUEST + 10);
+        let resp = send(autodiscover_post(
+            "/autodiscover/autodiscover.xml",
+            Some(&basic("nuno@example.org", "pw")),
+            &big,
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let resp = send(
+            Request::get("/autodiscover/autodiscover.xml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn autodiscover_v2_json() {
+        let resp = send(
+            Request::get(
+                "/autodiscover/autodiscover.json/v1.0/nuno@example.org?Protocol=ActiveSync&RedirectCount=1",
+            )
+            .header("host", "mail.example.org")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(
+            v["Url"],
+            "https://mail.example.org/Microsoft-Server-ActiveSync"
+        );
+
+        let resp = send(
+            Request::get("/autodiscover/autodiscover.json?Email=nuno@example.org&Protocol=Ews")
+                .header("host", "mail.example.org")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn unknown_paths_are_not_found() {
+        let resp = send(Request::get("/elsewhere").body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

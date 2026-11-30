@@ -54,6 +54,12 @@ security = "starttls"
 # port = 4190
 # script = "rustsync"
 
+[autodiscover]
+# The ActiveSync URL that Autodiscover hands out, on the host name of the
+# TLS certificate. Set it: without it the URL is built from the request's
+# host, which is wrong when other domains' sites forward autodiscover here.
+url = "https://mail.example.org/Microsoft-Server-ActiveSync"
+
 [state]
 # SQLite database for device and sync state.
 path = "/var/lib/rustsync/state.db"

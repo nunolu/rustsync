@@ -33,6 +33,21 @@ pub struct Config {
     /// ManageSieve, for out-of-office replies set from devices. Without
     /// it, devices see out of office as off and cannot change it.
     pub sieve: Option<crate::sieve::SieveConfig>,
+    /// Autodiscover settings.
+    #[serde(default)]
+    pub autodiscover: AutodiscoverConfig,
+}
+
+/// Autodiscover: the URL devices are sent to.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutodiscoverConfig {
+    /// The public ActiveSync URL, on the host name of the TLS certificate
+    /// (`https://mail.example.org/Microsoft-Server-ActiveSync`). Without
+    /// it, the URL is built from the request's `X-Forwarded-Host` or `Host`
+    /// header, which is wrong when the proxy rewrites the host or when
+    /// other domains' sites forward their autodiscover requests here.
+    pub url: Option<String>,
 }
 
 /// CalDAV/CardDAV server (Radicale). Users log in with their own mail

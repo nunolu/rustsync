@@ -70,6 +70,7 @@ The example is commented. On an ISPConfig server change:
 | `[sieve] host` | the same host name, port 4190, STARTTLS. Leave the section out without ManageSieve |
 | `[dav] timezone` | the server's users' zone, e.g. `Europe/Luxembourg` |
 | `[dav] gal` | shared directory address books, if you make them (step 7) |
+| `[autodiscover] url` | `https://mail.example.org/Microsoft-Server-ActiveSync`, the URL phones are sent to |
 | `[state] path` | keep `/var/lib/rustsync/state.db`; the systemd unit creates the directory |
 
 Check it:
@@ -156,6 +157,33 @@ curl -si -u 'user@example.org' -X OPTIONS https://mail.example.org/Microsoft-Ser
   | grep -i ms-asprotocolversions
 # ms-asprotocolversions: 14.0,14.1,16.0,16.1
 ```
+
+### Autodiscover
+
+With Autodiscover a user types only their address and password; the phone finds the
+server itself. iOS Mail asks `https://autodiscover.<domain>/autodiscover/autodiscover.xml`
+(and the same path on `<domain>`), logging in with the address and password, and
+rustsync answers with `[autodiscover] url`. Outlook also tries the unauthenticated
+`/autodiscover/autodiscover.json` form, which rustsync answers the same way.
+
+For each mail domain:
+
+1. Add a DNS record `autodiscover.<domain>` pointing at the server (a CNAME to
+   `mail.example.org` is simplest).
+2. In ISPConfig, add `autodiscover.<domain>` to the mail host's site under
+   **Sites > Aliasdomain for Website**. The directives above already cover
+   `/autodiscover/`, and the site's Let's Encrypt certificate picks up the alias.
+
+Test it:
+
+```sh
+curl -s -u 'user@example.org' -H 'Content-Type: text/xml' \
+  --data '<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/requestschema/2006"><Request><EMailAddress>user@example.org</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006</AcceptableResponseSchema></Request></Autodiscover>' \
+  https://autodiscover.example.org/autodiscover/autodiscover.xml | grep -o '<Url>[^<]*'
+# <Url>https://mail.example.org/Microsoft-Server-ActiveSync
+```
+
+Without Autodiscover, users enter the server name by hand (step 11).
 
 ## 7. Radicale (contacts and calendars)
 
@@ -273,8 +301,9 @@ sent. Two things to keep in mind:
 ## 11. Set up a phone
 
 **iOS Mail:** Settings > Mail > Accounts > Add Account > Microsoft Exchange. Enter the
-mail address, choose *Configure Manually*, enter the password, then server
-`mail.example.org`, user name the full mail address, domain empty. Choose which of
+mail address, choose *Sign In* and enter the password; with Autodiscover set up that is
+all. Otherwise choose *Configure Manually* and enter server `mail.example.org`, user
+name the full mail address, domain empty. Choose which of
 Mail, Contacts, Calendars, Reminders and Notes to sync (notes are not supported).
 
 **Outlook mobile:** Add account, enter the address, choose *Exchange* and the advanced

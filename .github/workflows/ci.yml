@@ -113,3 +113,5 @@ jobs:
         working-directory: fuzz
       - run: cargo fuzz run sieve_parse -- -max_total_time=60
         working-directory: fuzz
+      - run: cargo fuzz run autodiscover_request -- -max_total_time=60
+        working-directory: fuzz

@@ -3,9 +3,9 @@
 Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
 
 1. **Groundwork**: workspace, CI, licence, WBXML codec, fuzzing. *(PR #2)*
-2. **Protocol core** *(in progress)*: HTTP endpoint, OPTIONS, Autodiscover, Basic auth via IMAP LOGIN,
-   EAS code pages, Provision, FolderSync, state store. Done: everything except Autodiscover
-   (HTTP and auth in PR #3, Provision and state in PR #4, FolderSync in the next PR).
+2. **Protocol core** *(done)*: HTTP endpoint, OPTIONS, Autodiscover, Basic auth via IMAP LOGIN,
+   EAS code pages, Provision, FolderSync, state store. Done (HTTP and auth in PR #3,
+   Provision and state in PR #4, FolderSync in the next PR; Autodiscover in phase 7).
 3. **Email** *(done)*: Sync for mail, body preferences, ItemOperations, MoveItems, flags,
    SendMail, SmartReply, SmartForward. Done: Sync for mail with body preferences, flags
    and deletes; attachments, ItemOperations (attachment and item fetch, empty folder),
@@ -55,4 +55,6 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    filter that bans only the address the proxy saw (checked in CI), the inotify sysctl,
    Radicale 3.9 with Dovecot IMAP login, login cache and per-domain shared address lists,
    RCMCardDAV and Kolab calendar settings for Roundcube; `--check-config`; plain log
-   lines under systemd.
+   lines under systemd (PR #19). Autodiscover: the POX mobilesync request (Basic auth,
+   any spelling of the path) and Autodiscover v2 JSON for Outlook, answering with
+   `[autodiscover] url`; `autodiscover.<domain>` as ISPConfig alias domains.
