@@ -36,6 +36,9 @@ pub enum VObjectError {
     Unbalanced,
     /// No component at all.
     Empty,
+    /// A `BEGIN` without a usable component name (RFC 5545 3.1: an
+    /// IANA or X- name of letters, digits and dashes).
+    InvalidName,
 }
 
 impl std::fmt::Display for VObjectError {
@@ -45,6 +48,7 @@ impl std::fmt::Display for VObjectError {
             Self::TooDeep => "components nested too deeply",
             Self::Unbalanced => "unbalanced BEGIN/END",
             Self::Empty => "no component",
+            Self::InvalidName => "invalid component name",
         })
     }
 }
@@ -330,7 +334,11 @@ pub fn parse_all(text: &str) -> Result<Vec<Component>, VObjectError> {
             if stack.len() >= MAX_DEPTH {
                 return Err(VObjectError::TooDeep);
             }
-            stack.push(Component::new(&prop.value.trim().to_ascii_uppercase()));
+            let name = prop.value.trim();
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return Err(VObjectError::InvalidName);
+            }
+            stack.push(Component::new(&name.to_ascii_uppercase()));
         } else if prop.name == "END" {
             let Some(c) = stack.pop() else {
                 return Err(VObjectError::Unbalanced);
@@ -623,6 +631,12 @@ mod tests {
         assert_eq!(parse("BEGIN:VCARD\n"), Err(VObjectError::Unbalanced));
         assert_eq!(parse("END:VCARD\n"), Err(VObjectError::Unbalanced));
         assert_eq!(parse("BEGIN:A\nEND:B\n"), Err(VObjectError::Unbalanced));
+        // Found by fuzzing: a name the writer cannot give back.
+        assert_eq!(
+            parse("BEGIN:VCARD\nBEGIN:\t\0\0.\nEND:\t\0\0.\nEND:VCARD\n"),
+            Err(VObjectError::InvalidName)
+        );
+        assert_eq!(parse("BEGIN:\nEND:\n"), Err(VObjectError::InvalidName));
         assert_eq!(parse("hello"), Err(VObjectError::Empty));
         let deep = "BEGIN:A\n".repeat(9) + &"END:A\n".repeat(9);
         assert_eq!(parse(&deep), Err(VObjectError::TooDeep));
