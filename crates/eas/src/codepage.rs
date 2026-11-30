@@ -779,6 +779,33 @@ pub mod rights_management {
     pub const REMOVE_RIGHTS_MANAGEMENT_PROTECTION: u8 = 0x18;
 }
 
+/// Code page 25 (Find).
+pub mod find {
+    pub const PAGE: u8 = 0x19;
+    pub const FIND: u8 = 0x05;
+    pub const SEARCH_ID: u8 = 0x06;
+    pub const EXECUTE_SEARCH: u8 = 0x07;
+    pub const MAIL_BOX_SEARCH_CRITERION: u8 = 0x08;
+    pub const QUERY: u8 = 0x09;
+    pub const STATUS: u8 = 0x0a;
+    pub const FREE_TEXT: u8 = 0x0b;
+    pub const OPTIONS: u8 = 0x0c;
+    pub const RANGE: u8 = 0x0d;
+    pub const DEEP_TRAVERSAL: u8 = 0x0e;
+    pub const RESPONSE: u8 = 0x11;
+    pub const RESULT: u8 = 0x12;
+    pub const PROPERTIES: u8 = 0x13;
+    pub const PREVIEW: u8 = 0x14;
+    pub const HAS_ATTACHMENTS: u8 = 0x15;
+    pub const TOTAL: u8 = 0x16;
+    pub const DISPLAY_CC: u8 = 0x17;
+    pub const DISPLAY_BCC: u8 = 0x18;
+    pub const GAL_SEARCH_CRITERION: u8 = 0x19;
+    pub const MAX_PICTURES: u8 = 0x20;
+    pub const MAX_SIZE: u8 = 0x21;
+    pub const PICTURE: u8 = 0x22;
+}
+
 /// Returns the MS-ASWBXML name of a code page.
 #[must_use]
 pub const fn page_name(page: u8) -> Option<&'static str> {
@@ -808,6 +835,7 @@ pub const fn page_name(page: u8) -> Option<&'static str> {
         0x16 => Some("Email2"),
         0x17 => Some("Notes"),
         0x18 => Some("RightsManagement"),
+        0x19 => Some("Find"),
         _ => None,
     }
 }
@@ -1439,6 +1467,28 @@ pub const fn tag_name(page: u8, tag: u8) -> Option<&'static str> {
         (0x18, 0x16) => Some("TemplateDescription"),
         (0x18, 0x17) => Some("ContentOwner"),
         (0x18, 0x18) => Some("RemoveRightsManagementProtection"),
+        (0x19, 0x05) => Some("Find"),
+        (0x19, 0x06) => Some("SearchId"),
+        (0x19, 0x07) => Some("ExecuteSearch"),
+        (0x19, 0x08) => Some("MailBoxSearchCriterion"),
+        (0x19, 0x09) => Some("Query"),
+        (0x19, 0x0a) => Some("Status"),
+        (0x19, 0x0b) => Some("FreeText"),
+        (0x19, 0x0c) => Some("Options"),
+        (0x19, 0x0d) => Some("Range"),
+        (0x19, 0x0e) => Some("DeepTraversal"),
+        (0x19, 0x11) => Some("Response"),
+        (0x19, 0x12) => Some("Result"),
+        (0x19, 0x13) => Some("Properties"),
+        (0x19, 0x14) => Some("Preview"),
+        (0x19, 0x15) => Some("HasAttachments"),
+        (0x19, 0x16) => Some("Total"),
+        (0x19, 0x17) => Some("DisplayCc"),
+        (0x19, 0x18) => Some("DisplayBcc"),
+        (0x19, 0x19) => Some("GalSearchCriterion"),
+        (0x19, 0x20) => Some("MaxPictures"),
+        (0x19, 0x21) => Some("MaxSize"),
+        (0x19, 0x22) => Some("Picture"),
         _ => None,
     }
 }

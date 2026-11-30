@@ -17,7 +17,7 @@ PAGES = {
     0x0B: "ValidateCert", 0x0C: "Contacts2", 0x0D: "Ping", 0x0E: "Provision",
     0x0F: "Search", 0x10: "GAL", 0x11: "AirSyncBase", 0x12: "Settings",
     0x13: "DocumentLibrary", 0x14: "ItemOperations", 0x15: "ComposeMail",
-    0x16: "Email2", 0x17: "Notes", 0x18: "RightsManagement",
+    0x16: "Email2", 0x17: "Notes", 0x18: "RightsManagement", 0x19: "Find",
 }
 
 # Spec names where Z-Push uses a legacy name without a comment.
@@ -34,6 +34,16 @@ SUPPLEMENT = {
         (0x24, "State"), (0x25, "Country"), (0x26, "PostalCode"), (0x27, "Latitude"),
         (0x28, "Longitude"), (0x29, "Accuracy"), (0x2A, "Altitude"),
         (0x2B, "AltitudeAccuracy"), (0x2C, "LocationUri"), (0x2D, "InstanceId"),
+    ],
+    # Find (16.1), a page Z-Push 2.7.7 does not have.
+    0x19: [
+        (0x05, "Find"), (0x06, "SearchId"), (0x07, "ExecuteSearch"),
+        (0x08, "MailBoxSearchCriterion"), (0x09, "Query"), (0x0A, "Status"),
+        (0x0B, "FreeText"), (0x0C, "Options"), (0x0D, "Range"), (0x0E, "DeepTraversal"),
+        (0x11, "Response"), (0x12, "Result"), (0x13, "Properties"), (0x14, "Preview"),
+        (0x15, "HasAttachments"), (0x16, "Total"), (0x17, "DisplayCc"), (0x18, "DisplayBcc"),
+        (0x19, "GalSearchCriterion"), (0x20, "MaxPictures"), (0x21, "MaxSize"),
+        (0x22, "Picture"),
     ],
 }
 
@@ -69,7 +79,7 @@ def main(path: str) -> None:
             pages[current].append((tag, name, alias))
 
     for page, tags in SUPPLEMENT.items():
-        have = {t for t, _, _ in pages[page]}
+        have = {t for t, _, _ in pages.setdefault(page, [])}
         for tag, name in tags:
             if tag not in have:
                 pages[page].append((tag, name, None))

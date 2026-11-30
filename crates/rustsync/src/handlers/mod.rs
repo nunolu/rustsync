@@ -1,5 +1,6 @@
 //! ActiveSync command handlers.
 
+pub mod find;
 pub mod foldersync;
 pub mod getitemestimate;
 pub mod itemoperations;
@@ -149,6 +150,7 @@ pub async fn dispatch(
         Command::MeetingResponse => meetingresponse::handle(ctx, backends, body).await,
         Command::Search => search::handle(ctx, backends, body).await,
         Command::Settings => settings::handle(ctx, backends, body).await,
+        Command::Find => find::handle(ctx, backends, body).await,
         _ => Ok(Reply::NotImplemented),
     }
 }
