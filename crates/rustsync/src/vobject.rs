@@ -288,6 +288,12 @@ impl Component {
             }
             line.push(':');
             line.push_str(&p.value.replace(['\r', '\n'], ""));
+            if is_quoted_printable_line(&line) {
+                // A soft line break at the end would join the next line.
+                while line.ends_with('=') {
+                    line.pop();
+                }
+            }
             fold_into(out, &line);
         }
         for c in &self.children {
@@ -387,10 +393,9 @@ fn unfold(text: &str) -> Result<Vec<String>, VObjectError> {
         if let Some(rest) = raw.strip_prefix([' ', '\t'])
             && let Some(last) = lines.last_mut()
         {
+            // A folded line: what ends the property is its last piece.
             last.push_str(rest);
-            continue;
-        }
-        if qp_continues && let Some(last) = lines.last_mut() {
+        } else if qp_continues && let Some(last) = lines.last_mut() {
             last.pop();
             last.push_str(raw);
         } else {
@@ -637,6 +642,18 @@ mod tests {
             Err(VObjectError::InvalidName)
         );
         assert_eq!(parse("BEGIN:\nEND:\n"), Err(VObjectError::InvalidName));
+        // Found by fuzzing: a quoted-printable value ending in a soft break
+        // must not swallow END when written and read again.
+        let mut c = Component::new("VCARD");
+        c.props
+            .push(Property::raw("NOTE", "a=").with_param("ENCODING", &["QUOTED-PRINTABLE"]));
+        let back = parse(&c.to_text()).unwrap();
+        assert_eq!(back.text_of("NOTE").as_deref(), Some("a"));
+        let long = format!(
+            "BEGIN:VCARD\nNOTE;ENCODING=QUOTED-PRINTABLE:{}=\n b\nEND:VCARD\n",
+            "x".repeat(70)
+        );
+        assert_eq!(parse(&long).unwrap().props.len(), 1);
         assert_eq!(parse("hello"), Err(VObjectError::Empty));
         let deep = "BEGIN:A\n".repeat(9) + &"END:A\n".repeat(9);
         assert_eq!(parse(&deep), Err(VObjectError::TooDeep));
