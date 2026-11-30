@@ -376,7 +376,7 @@ mod tests {
                 t(Field::Text, "Nuno")
             ]
         );
-        assert!(free_text("   ").is_empty());
+        assert_eq!(free_text("   "), []);
         assert_eq!(free_text(&"a ".repeat(100)).len(), 16);
     }
 
@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(r.slice(&[0, 1, 2, 3]), &[2, 3]);
         assert_eq!(r.returned(2).as_deref(), Some("2-3"));
         assert_eq!(r.returned(0), None);
-        assert!(Range { first: 9, last: 12 }.slice(&[1]).is_empty());
+        assert_eq!(Range { first: 9, last: 12 }.slice(&[1]), [] as [i32; 0]);
     }
 
     #[test]

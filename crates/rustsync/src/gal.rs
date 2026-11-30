@@ -465,7 +465,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.total, 0);
-        assert!(dav.server().log.is_empty());
+        assert_eq!(dav.server().log, [] as [String; 0]);
 
         // Paging.
         let found = search(&dav, &cache, login(), "bru", Range { first: 1, last: 5 })

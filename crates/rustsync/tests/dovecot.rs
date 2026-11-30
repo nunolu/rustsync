@@ -368,7 +368,7 @@ async fn search_finds_mail_with_utf8_and_dates() {
             &search("hallo", Some("2100-01-01T00:00:00.000Z")),
         )
         .await;
-    assert!(subjects(&r).is_empty());
+    assert_eq!(subjects(&r), [] as [String; 0]);
 }
 
 fn base64_encode(s: &str) -> String {
