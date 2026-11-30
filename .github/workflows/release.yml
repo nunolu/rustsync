@@ -5,11 +5,16 @@ name: Release
 # notes come from docs/releases/vX.Y.Z.md. Versions below 1.0 and tags with a
 # suffix (v1.0.0-rc.1) are marked as pre-releases.
 #
-# Pull requests that touch this workflow build the bundle without publishing.
+# A release made on GitHub's "new release" page works too: its tag starts this
+# workflow, which then attaches the files, sets the notes and marks it as a
+# pre-release where that applies. Pull requests that touch this workflow build
+# the bundle without publishing.
 
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -17,6 +22,10 @@ on:
 
 permissions:
   contents: read
+
+# A tag made with a release on GitHub's page fires both events; run once at a time.
+concurrency:
+  group: release-${{ github.ref }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -69,8 +78,14 @@ jobs:
           case "$GITHUB_REF_NAME" in
             v0.*|*-*) prerelease=--prerelease ;;
           esac
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --verify-tag \
-            --title "rustsync ${GITHUB_REF_NAME#v}" \
-            --notes-file "docs/releases/$GITHUB_REF_NAME.md" \
-            $prerelease
+          title="rustsync ${GITHUB_REF_NAME#v}"
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Made on GitHub's release page: fill it in.
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file "$notes" \
+              ${prerelease:+--prerelease}
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+              --title "$title" --notes-file "$notes" $prerelease
+          fi
