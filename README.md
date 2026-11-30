@@ -20,6 +20,11 @@ async task, so push for many devices fits in one small process.
 - IMAP, SMTP submission, CalDAV, CardDAV
 - Behaviour ported from Z-Push 2.7.7 ([docs/reference.md](docs/reference.md))
 
+## Releases
+
+Prebuilt static x86_64 Linux binaries, bundled with the deployment files and the
+install guide, are on the [releases page](https://github.com/nunolu/rustsync/releases).
+
 ## Building
 
 ```sh

@@ -1,0 +1,76 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds a static Linux binary, bundles it with the
+# deployment files and the install guide, and publishes a GitHub release whose
+# notes come from docs/releases/vX.Y.Z.md. Versions below 1.0 and tags with a
+# suffix (v1.0.0-rc.1) are marked as pre-releases.
+#
+# Pull requests that touch this workflow build the bundle without publishing.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - tools/package-release.sh
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build x86_64-linux-musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Check the tag matches the crate version and has notes
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "rustsync") | .version')
+          test "v$version" = "$GITHUB_REF_NAME" \
+            || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+          test -f "docs/releases/$GITHUB_REF_NAME.md" \
+            || { echo "missing docs/releases/$GITHUB_REF_NAME.md"; exit 1; }
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl -p rustsync
+      - run: tools/package-release.sh target/x86_64-unknown-linux-musl/release/rustsync dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=
+          case "$GITHUB_REF_NAME" in
+            v0.*|*-*) prerelease=--prerelease ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag \
+            --title "rustsync ${GITHUB_REF_NAME#v}" \
+            --notes-file "docs/releases/$GITHUB_REF_NAME.md" \
+            $prerelease

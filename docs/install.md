@@ -36,7 +36,27 @@ apache2ctl -M 2>/dev/null | grep proxy_http || nginx -v
 - If **Z-Push** is installed, it owns `/Microsoft-Server-ActiveSync` (for example
   `/etc/apache2/conf-enabled/z-push.conf`). Disable it when you switch (step 6).
 
-## 2. Build and install the binary
+## 2. Install the binary
+
+### From a release (recommended)
+
+Each [release](https://github.com/nunolu/rustsync/releases) has a static x86_64 Linux
+binary that runs on any distribution, bundled with the files from `deploy/` and this
+guide. Download the archive and `SHA256SUMS` from the release page, then:
+
+```sh
+sha256sum -c SHA256SUMS
+tar xzf rustsync-*-x86_64-linux-musl.tar.gz
+cd rustsync-*-x86_64-linux-musl
+sudo install -m 0755 rustsync /usr/local/bin/rustsync
+rustsync --version
+```
+
+Run the rest of this guide from that directory: it has the same layout as the
+repository. To update later: unpack the new release, install the binary,
+`systemctl restart rustsync`.
+
+### From source
 
 rustsync needs Rust 1.89 or newer; Debian's packaged Rust is older, so use rustup.
 Build as an ordinary user, not root:
@@ -320,7 +340,7 @@ mailboxes. If a phone gets stuck, delete the account on it and add it again.
 
 | Path | What | Back up? |
 |---|---|---|
-| `/usr/local/bin/rustsync` | the binary | no, rebuild |
+| `/usr/local/bin/rustsync` | the binary | no, reinstall |
 | `/etc/rustsync/rustsync.toml` | configuration | yes |
 | `/var/lib/rustsync/state.db` | device and sync state | optional; losing it makes devices sync everything again |
 | `/etc/radicale/` | Radicale configuration and rights | yes |
