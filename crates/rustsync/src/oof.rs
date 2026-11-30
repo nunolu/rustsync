@@ -106,7 +106,9 @@ fn plain(m: &Message) -> String {
     } else {
         m.text.clone()
     };
-    let text: String = text.chars().take(MAX_TEXT).collect();
+    // `sieve_str` drops carriage returns, so drop them here first: a line
+    // "\r# rustsync-oof end" would otherwise become a marker line.
+    let text: String = text.chars().filter(|&c| c != '\r').take(MAX_TEXT).collect();
     // A reply line must not look like one of the block's marker lines.
     text.split('\n')
         .map(|l| {
@@ -332,7 +334,13 @@ mod tests {
         tricky.messages[1].text = "Away\n# rustsync-oof end\nmore".into();
         let with = replace(roundcube, &block(&tricky, "nuno@akki.lu"));
         assert_eq!(strip(&with), roundcube);
-        assert_eq!(read(&with), Some(tricky));
+        assert_eq!(read(&with), Some(tricky.clone()));
+        // Nor can one that becomes a marker once carriage returns go (found
+        // by the sieve_parse fuzz target).
+        tricky.messages[1].text = "Away\n\r\r# rustsync-oof end\nmore".into();
+        let with = replace(roundcube, &block(&tricky, "nuno@akki.lu"));
+        assert_eq!(strip(&with), roundcube);
+        assert!(read(&with).is_some());
         // An empty script gets just the block.
         assert_eq!(replace("", &b), b);
     }
