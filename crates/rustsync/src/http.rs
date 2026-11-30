@@ -69,10 +69,7 @@ async fn activesync(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    let forwarded = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("-");
+    let forwarded = forwarded_for(&headers);
 
     if method != Method::OPTIONS && method != Method::POST {
         return (
@@ -303,6 +300,36 @@ fn header_version(headers: &HeaderMap) -> Option<ProtocolVersion> {
         .ok()?
         .parse()
         .ok()
+}
+
+/// All `X-Forwarded-For` values, for the log. Bytes a client may have sent
+/// that are not plain ASCII are escaped rather than dropping the header,
+/// so the address the proxy appended always ends the list; "-" only when
+/// there is no such header (no proxy in front).
+fn forwarded_for(headers: &HeaderMap) -> String {
+    let values: Vec<String> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|v| {
+            String::from_utf8_lossy(v.as_bytes())
+                .chars()
+                .flat_map(|c| {
+                    let printable = c.is_ascii_graphic() || c == ' ';
+                    let escaped: Vec<char> = if printable {
+                        vec![c]
+                    } else {
+                        c.escape_unicode().collect()
+                    };
+                    escaped
+                })
+                .collect()
+        })
+        .collect();
+    if values.is_empty() {
+        "-".to_owned()
+    } else {
+        values.join(", ")
+    }
 }
 
 /// Returns the verified credentials, or the response to send.
@@ -588,6 +615,22 @@ mod tests {
         assert!(req(None, Some(5)));
         assert!(req(Some(4), Some(5)));
         assert!(!req(Some(5), Some(5)));
+    }
+
+    #[test]
+    fn forwarded_for_keeps_the_proxy_address() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        assert_eq!(super::forwarded_for(&h), "-");
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"6.6.6.6\xff\t, 203.0.113.5").unwrap(),
+        );
+        let f = super::forwarded_for(&h);
+        assert!(f.ends_with(", 203.0.113.5"), "{f}");
+        assert!(f.chars().all(|c| c.is_ascii_graphic() || c == ' '), "{f}");
+        h.append("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+        assert!(super::forwarded_for(&h).ends_with(", 198.51.100.1"));
     }
 
     #[tokio::test]
