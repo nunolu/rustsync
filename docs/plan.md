@@ -43,5 +43,8 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    limits, newest first, paging; LongId accepted by ItemOperations, SmartReply/SmartForward
    and MeetingResponse) and for the address list (the user's address books plus shared ones
    from `[dav] gal`, prefix matching, held in memory by ctag, pictures within MaxSize and
-   MaxPictures).
+   MaxPictures) (PR #16). Settings: UserInformation, DeviceInformation, DevicePassword
+   (refused), RightsManagementInformation (disabled), and out of office as a vacation rule in
+   the user's active Sieve script over ManageSieve (`[sieve]`), placed after its `require`
+   lines so Roundcube's filters keep working; ISPConfig's own scripts are untouched.
 7. **Deployment**: ISPConfig vhost snippet, systemd unit, fail2ban filter, install guide.

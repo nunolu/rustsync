@@ -323,6 +323,7 @@ mod tests {
                 push: &self.push,
                 dav: Some(&self.dav),
                 gal: &self.gal,
+                sieve: None,
             }
         }
 

@@ -88,6 +88,7 @@ impl Env {
             push: &self.push,
             dav: Some(&self.dav),
             gal: &rustsync::gal::Cache::default(),
+            sieve: None,
         };
         match handlers::dispatch(&ctx, backends, Some(body))
             .await

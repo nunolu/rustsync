@@ -5,7 +5,7 @@ calendar and contacts through it, while your existing servers keep the data: IMA
 (Dovecot), SMTP submission (Postfix) and CalDAV/CardDAV. It is built to sit next to
 an ISPConfig 3 mail server without changing it.
 
-**Status:** mail, push, contacts, calendar, tasks and meeting invitations (CardDAV and CalDAV, tested with Radicale) and search (mail and address list) work; settings, Find and deployment are next. Not ready
+**Status:** mail, push, contacts, calendar, tasks and meeting invitations (CardDAV and CalDAV, tested with Radicale) search (mail and address list) and settings (including out of office over ManageSieve) work; Find and deployment are next. Not ready
 for production yet. Push benchmark against Z-Push: [docs/benchmark.md](docs/benchmark.md). See [docs/plan.md](docs/plan.md).
 
 ## Why

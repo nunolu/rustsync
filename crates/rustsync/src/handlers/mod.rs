@@ -9,6 +9,7 @@ pub mod ping;
 pub mod provision;
 pub mod search;
 pub mod sendmail;
+pub mod settings;
 pub mod sync;
 
 use std::fmt;
@@ -54,6 +55,8 @@ pub struct Backends<'a> {
     pub dav: Option<&'a dyn DavStore>,
     /// Address books held for GAL searches.
     pub gal: &'a crate::gal::Cache,
+    /// The user's Sieve scripts (out of office), if `[sieve]` is set.
+    pub sieve: Option<&'a dyn crate::sieve::ScriptStore>,
 }
 
 impl Context {
@@ -145,6 +148,7 @@ pub async fn dispatch(
         Command::Ping => ping::handle(ctx, backends, body).await,
         Command::MeetingResponse => meetingresponse::handle(ctx, backends, body).await,
         Command::Search => search::handle(ctx, backends, body).await,
+        Command::Settings => settings::handle(ctx, backends, body).await,
         _ => Ok(Reply::NotImplemented),
     }
 }

@@ -85,6 +85,7 @@ impl Env {
             push: &self.push,
             dav: None,
             gal: &self.gal,
+            sieve: None,
         }
     }
 
@@ -374,4 +375,132 @@ async fn search_finds_mail_with_utf8_and_dates() {
 fn base64_encode(s: &str) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+/// ManageSieve of the test Dovecot (`RUSTSYNC_TEST_SIEVE`), if any.
+fn sieve() -> Option<rustsync::sieve::ManageSieve> {
+    let addr = std::env::var("RUSTSYNC_TEST_SIEVE").ok()?;
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    Some(rustsync::sieve::ManageSieve::new(
+        rustsync::sieve::SieveConfig {
+            host: host.into(),
+            port: Some(port.parse().unwrap()),
+            security: ImapSecurity::None,
+            script: "rustsync".into(),
+        },
+    ))
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn out_of_office_round_trip_through_managesieve() {
+    use rustsync::sieve::{Script, ScriptStore};
+    use rustsync_eas::codepage::settings as st;
+    let Some(env) = env(8).await else { return };
+    let Some(sieve) = sieve() else { return };
+    // Another client's script, as Roundcube writes it.
+    let roundcube = Script {
+        name: "roundcube".into(),
+        text: "require [\"fileinto\"];\n# rule:[Spam]\nif header :contains \"x-spam-flag\" \"yes\" {\n\tfileinto \"Trash\";\n}\n".into(),
+    };
+    sieve
+        .put_active(&env.user, &env.password, &roundcube)
+        .await
+        .unwrap();
+
+    let t = |tag, v: &str| Element::new(st::PAGE, tag).with(v);
+    let e = |tag| Element::new(st::PAGE, tag);
+    let run = |props: Vec<Element>| {
+        let mut root = e(st::SETTINGS);
+        root.children = props.into_iter().map(Into::into).collect();
+        let ctx = env.ctx(Command::Settings);
+        let sieve = &sieve;
+        let env = &env;
+        async move {
+            let mut b = env.backends();
+            b.sieve = Some(sieve);
+            match handlers::dispatch(&ctx, b, Some(&root)).await.unwrap() {
+                Reply::Wbxml(x) => x,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let status = |doc: &Element| {
+        doc.child(st::PAGE, st::OOF)
+            .and_then(|o| o.child(st::PAGE, st::STATUS))
+            .and_then(Element::text)
+            .unwrap()
+    };
+    let message = |applies, text: &str| {
+        e(st::OOF_MESSAGE)
+            .with(e(applies))
+            .with(t(st::ENABLED, "1"))
+            .with(t(st::REPLY_MESSAGE, text))
+            .with(t(st::BODY_TYPE, "Text"))
+    };
+    // Pigeonhole compiles the script on PUTSCRIPT, so a set that succeeds
+    // is valid Sieve.
+    let doc = run(vec![
+        e(st::OOF).with(
+            e(st::SET)
+                .with(t(st::OOF_STATE, "2"))
+                .with(t(st::START_TIME, "2026-12-20T00:00:00.000Z"))
+                .with(t(st::END_TIME, "2027-01-04T00:00:00.000Z"))
+                .with(message(
+                    st::APPLIES_TO_INTERNAL,
+                    "Back on \"4 January\".\nNuno",
+                ))
+                .with(message(
+                    st::APPLIES_TO_EXTERNAL_KNOWN,
+                    "Away until 4 January.",
+                )),
+        ),
+    ])
+    .await;
+    assert_eq!(status(&doc), "1");
+    let now = sieve
+        .active(&env.user, &env.password)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(now.name, "roundcube");
+    assert!(now.text.contains("vacation"), "{}", now.text);
+    assert!(now.text.contains("fileinto \"Trash\""));
+
+    let doc = run(vec![
+        e(st::OOF).with(e(st::GET).with(t(st::BODY_TYPE, "Text"))),
+    ])
+    .await;
+    assert_eq!(status(&doc), "1");
+    let get = doc
+        .child(st::PAGE, st::OOF)
+        .and_then(|o| o.child(st::PAGE, st::GET))
+        .unwrap();
+    assert_eq!(
+        get.child(st::PAGE, st::OOF_STATE)
+            .and_then(Element::text)
+            .as_deref(),
+        Some("2")
+    );
+    let texts: Vec<String> = get
+        .elements()
+        .filter_map(|m| m.child(st::PAGE, st::REPLY_MESSAGE))
+        .filter_map(Element::text)
+        .collect();
+    assert_eq!(
+        texts,
+        ["Back on \"4 January\".\nNuno", "Away until 4 January."]
+    );
+
+    let doc = run(vec![
+        e(st::OOF).with(e(st::SET).with(t(st::OOF_STATE, "0"))),
+    ])
+    .await;
+    assert_eq!(status(&doc), "1");
+    let now = sieve
+        .active(&env.user, &env.password)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(now.text.replace("\r\n", "\n"), roundcube.text);
 }

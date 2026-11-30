@@ -435,6 +435,7 @@ mod tests {
             push: &env.push,
             dav: Some(&env.dav),
             gal: &crate::gal::Cache::default(),
+            sieve: None,
         };
         let mut root = Element::new(mr::PAGE, mr::MEETING_RESPONSE);
         for r in requests {

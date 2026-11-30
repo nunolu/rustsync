@@ -235,6 +235,7 @@ mod tests {
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
             dav: None,
             gal: &crate::gal::Cache::default(),
+            sieve: None,
         };
         let reply = handle(&test_context(Command::FolderSync), backends, body.as_ref())
             .await
@@ -385,6 +386,7 @@ mod tests {
                     push: &crate::push::Push::new(crate::config::PushConfig::default()),
                     dav: Some(dav),
                     gal: &crate::gal::Cache::default(),
+                    sieve: None,
                 };
                 match handle(
                     &test_context(Command::FolderSync),

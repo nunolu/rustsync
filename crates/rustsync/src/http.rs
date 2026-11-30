@@ -45,6 +45,8 @@ pub struct AppState {
     pub dav: Option<Arc<dyn DavStore>>,
     /// Address books held for GAL searches.
     pub gal: Arc<crate::gal::Cache>,
+    /// The user's Sieve scripts, if `[sieve]` is set.
+    pub sieve: Option<Arc<dyn crate::sieve::ScriptStore>>,
 }
 
 /// Content type of ActiveSync request and response bodies.
@@ -160,6 +162,7 @@ async fn activesync(
         push: &state.push,
         dav: state.dav.as_deref(),
         gal: &state.gal,
+        sieve: state.sieve.as_deref(),
     };
     reply_response(
         command,
@@ -384,6 +387,7 @@ mod tests {
             push: Arc::new(crate::push::Push::new(crate::config::PushConfig::default())),
             dav: None,
             gal: Arc::default(),
+            sieve: None,
         })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
     }

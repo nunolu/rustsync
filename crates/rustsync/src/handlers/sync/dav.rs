@@ -887,6 +887,7 @@ mod tests {
             push: &env.push,
             dav: Some(&env.dav),
             gal: &crate::gal::Cache::default(),
+            sieve: None,
         };
         let Reply::Wbxml(doc) = handle(&test_context(Command::Sync), backends, Some(&body))
             .await

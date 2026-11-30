@@ -324,6 +324,7 @@ a,b\r\n1,2\r\n--m--\r\n";
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
             dav: None,
             gal: &crate::gal::Cache::default(),
+            sieve: None,
         };
         let Reply::Wbxml(doc) = handle(
             &test_context(Command::ItemOperations),

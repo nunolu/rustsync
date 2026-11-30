@@ -30,6 +30,9 @@ pub struct Config {
     /// CalDAV/CardDAV server for contacts and calendars. Without it,
     /// devices see mail folders only.
     pub dav: Option<DavConfig>,
+    /// ManageSieve, for out-of-office replies set from devices. Without
+    /// it, devices see out of office as off and cannot change it.
+    pub sieve: Option<crate::sieve::SieveConfig>,
 }
 
 /// CalDAV/CardDAV server (Radicale). Users log in with their own mail

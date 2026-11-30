@@ -37,11 +37,12 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y dovecot-imapd
+      - run: sudo apt-get update && sudo apt-get install -y dovecot-imapd dovecot-managesieved dovecot-sieve
       - run: sudo tools/test-dovecot.sh /tmp/rustsync-dovecot
       - run: cargo test -p rustsync --test dovecot --locked
         env:
           RUSTSYNC_TEST_IMAP: 127.0.0.1:1143
+          RUSTSYNC_TEST_SIEVE: 127.0.0.1:14190
 
   radicale:
     name: integration (Radicale)
@@ -95,4 +96,6 @@ jobs:
       - run: cargo fuzz run dav_xml -- -max_total_time=60
         working-directory: fuzz
       - run: cargo fuzz run search_query -- -max_total_time=60
+        working-directory: fuzz
+      - run: cargo fuzz run sieve_parse -- -max_total_time=60
         working-directory: fuzz

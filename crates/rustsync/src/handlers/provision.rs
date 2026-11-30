@@ -166,7 +166,7 @@ fn provision_doc() -> Element {
     doc
 }
 
-fn parse_device_info(set: &Element) -> DeviceInfo {
+pub(crate) fn parse_device_info(set: &Element) -> DeviceInfo {
     let field = |tag| set.child(s::PAGE, tag).and_then(Element::text);
     DeviceInfo {
         model: field(s::MODEL),

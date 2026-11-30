@@ -1054,6 +1054,7 @@ mod tests {
             push: &env.push,
             dav: None,
             gal: &crate::gal::Cache::default(),
+            sieve: None,
         };
         handle(&test_context(Command::Sync), backends, body.as_ref())
             .await

@@ -98,6 +98,9 @@ async fn serve(config: Config) -> std::io::Result<()> {
         })),
         dav,
         gal: Arc::default(),
+        sieve: config.sieve.clone().map(|c| {
+            Arc::new(rustsync::sieve::ManageSieve::new(c)) as Arc<dyn rustsync::sieve::ScriptStore>
+        }),
     };
     let push = Arc::clone(&state.push);
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();

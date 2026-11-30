@@ -42,6 +42,18 @@ poll_interval = 60
 # server hosts unrelated domains.
 # gal = ["/directory/akki.lu/"]
 
+[sieve]
+# ManageSieve (Dovecot Pigeonhole), for out-of-office replies set from a
+# phone. rustsync logs in as the user and adds a vacation rule to the
+# user's active script (Roundcube's managesieve script, for example), or
+# creates the script below if there is none. ISPConfig's own scripts
+# (sieve_before/sieve_after) are not touched. Leave this section out and
+# devices show out of office as off.
+host = "mail.example.org"
+security = "starttls"
+# port = 4190
+# script = "rustsync"
+
 [state]
 # SQLite database for device and sync state.
 path = "/var/lib/rustsync/state.db"

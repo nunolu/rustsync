@@ -606,6 +606,7 @@ mod tests {
                 push: &crate::push::Push::new(crate::config::PushConfig::default()),
                 dav: Some(&self.dav),
                 gal: &self.gal,
+                sieve: None,
             };
             match handle(&test_context(Command::Search), backends, Some(&req))
                 .await

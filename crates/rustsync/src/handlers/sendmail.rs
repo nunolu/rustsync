@@ -354,6 +354,7 @@ Subject: hello\r\n\r\nHi there\r\n";
             push: &crate::push::Push::new(crate::config::PushConfig::default()),
             dav: None,
             gal: &crate::gal::Cache::default(),
+            sieve: None,
         };
         match handle(&test_context(command), backends, Some(&body))
             .await
