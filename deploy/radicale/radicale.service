@@ -1,0 +1,34 @@
+# systemd unit for Radicale installed in a virtualenv at /opt/radicale
+# (see docs/install.md). Install to /etc/systemd/system/radicale.service.
+
+[Unit]
+Description=Radicale CalDAV and CardDAV server
+After=network-online.target dovecot.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/opt/radicale/bin/radicale --config /etc/radicale/config
+Restart=on-failure
+RestartSec=5s
+
+DynamicUser=yes
+StateDirectory=radicale
+StateDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

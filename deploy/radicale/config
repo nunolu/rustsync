@@ -1,0 +1,49 @@
+# Radicale configuration for rustsync on an ISPConfig server.
+# Install to /etc/radicale/config (see docs/install.md). Tested with
+# Radicale 3.9.2.
+
+[server]
+# Only rustsync and Roundcube on this host talk to Radicale. To offer
+# CalDAV/CardDAV to desktop clients too, proxy /radicale/ in the vhost
+# instead of opening this port.
+hosts = 127.0.0.1:5232
+# rustsync checks each device's address books and calendars while it waits
+# for push, and Roundcube adds its own requests. The default of 8 parallel
+# connections is too few for more than a handful of devices.
+max_connections = 64
+
+[auth]
+# Log in to Dovecot with the user's mail address and password, the same
+# login rustsync, Roundcube and the phones use. Dovecot accepts plaintext
+# logins from localhost; use starttls with the certificate's host name
+# (mail.example.org:143) to encrypt this hop as well.
+type = imap
+imap_host = 127.0.0.1:143
+imap_security = none
+# Cache logins in memory. Without this every DAV request is a Dovecot
+# login, and rustsync makes several per sync and per check while a device
+# waits. rustsync remembers logins for 5 minutes ([auth] cache_ttl), so
+# match that here.
+cache_logins = True
+cache_successful_logins_expiry = 300
+cache_failed_logins_expiry = 90
+# Phones and Roundcube may send the same address in different case; Dovecot
+# accepts both, but Radicale would keep two separate sets of collections.
+lc_username = True
+
+[rights]
+# Each user sees only their own collections, plus the shared directory
+# address books listed in the rights file (rustsync's [dav] gal).
+type = from_file
+file = /etc/radicale/rights
+
+[storage]
+filesystem_folder = /var/lib/radicale/collections
+
+[web]
+# Radicale's web interface is not needed: rustsync and Roundcube create
+# the collections.
+type = none
+
+[logging]
+level = warning

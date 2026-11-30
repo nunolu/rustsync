@@ -1,0 +1,21 @@
+# fail2ban jail for rustsync. Copy to /etc/fail2ban/jail.d/rustsync.local
+# and the filter to /etc/fail2ban/filter.d/rustsync.conf, then run
+# `fail2ban-client reload`.
+#
+# Keep 127.0.0.1 in ignoreip (fail2ban's default): rustsync logs in to
+# Dovecot from localhost, so a jail that banned 127.0.0.1 would cut off every
+# device and Roundcube.
+#
+# Outlook mobile reaches the server from Microsoft's cloud, so all Outlook
+# users share a few source addresses. One user with a stale password could
+# get those banned for everyone. If you use Outlook mobile, keep maxretry
+# generous or add Microsoft's ranges to ignoreip.
+
+[rustsync]
+enabled  = true
+backend  = systemd
+filter   = rustsync
+port     = http,https
+maxretry = 10
+findtime = 10m
+bantime  = 1h

@@ -1,0 +1,59 @@
+# systemd unit for rustsync. Install to /etc/systemd/system/rustsync.service.
+# The binary goes to /usr/local/bin/rustsync and the configuration to
+# /etc/rustsync/rustsync.toml (see docs/install.md).
+
+[Unit]
+Description=rustsync ActiveSync gateway
+Documentation=https://github.com/nunolu/rustsync/blob/main/docs/install.md
+After=network-online.target dovecot.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStartPre=/usr/local/bin/rustsync --config /etc/rustsync/rustsync.toml --check-config
+ExecStart=/usr/local/bin/rustsync --config /etc/rustsync/rustsync.toml
+Environment=RUST_LOG=info
+Restart=on-failure
+RestartSec=5s
+# SIGTERM answers the waiting Pings at once; devices simply Ping again.
+TimeoutStopSec=30s
+
+# A system user of its own, created on first start; it owns only the state.
+DynamicUser=yes
+StateDirectory=rustsync
+StateDirectoryMode=0700
+ConfigurationDirectory=rustsync
+
+# Each waiting device holds a client socket and an IMAP connection.
+LimitNOFILE=65536
+
+# Hardening: rustsync only needs the network and its state directory.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

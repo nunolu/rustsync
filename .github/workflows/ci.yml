@@ -57,6 +57,20 @@ jobs:
         env:
           RUSTSYNC_TEST_DAV: http://127.0.0.1:5232/
 
+  deploy:
+    name: deployment files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y fail2ban
+      - run: tools/test-fail2ban.sh
+      # The units name binaries that are installed later; stand-ins let
+      # systemd-analyze check everything else.
+      - run: |
+          sudo install -D -m 0755 /bin/true /usr/local/bin/rustsync
+          sudo install -D -m 0755 /bin/true /opt/radicale/bin/radicale
+          systemd-analyze verify deploy/systemd/rustsync.service deploy/radicale/radicale.service
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest

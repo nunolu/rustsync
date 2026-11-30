@@ -1,5 +1,6 @@
 //! rustsync: a native Exchange ActiveSync gateway (the server binary).
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,18 +19,20 @@ use rustsync::push::Push;
 use rustsync::smtp::SmtpClient;
 use rustsync::state::StateStore;
 
-const USAGE: &str = "usage: rustsync [--config <path>] | --version";
+const USAGE: &str = "usage: rustsync [--config <path>] [--check-config] | --version";
 const DEFAULT_CONFIG: &str = "/etc/rustsync/rustsync.toml";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut config_path = PathBuf::from(DEFAULT_CONFIG);
+    let mut check_only = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" | "-V" => {
                 println!("rustsync {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
+            "--check-config" => check_only = true,
             "--config" | "-c" => {
                 let Some(p) = args.next() else {
                     eprintln!("{USAGE}");
@@ -44,10 +47,6 @@ fn main() -> ExitCode {
         }
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
-
     let config = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -55,6 +54,23 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if check_only {
+        println!("{}: ok", config_path.display());
+        return ExitCode::SUCCESS;
+    }
+
+    // Under systemd the journal adds its own timestamps, and colour codes
+    // would end up in the log lines that the fail2ban filter reads.
+    let journal = std::env::var_os("JOURNAL_STREAM").is_some();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(!journal && std::io::stdout().is_terminal());
+    if journal {
+        builder.without_time().init();
+    } else {
+        builder.init();
+    }
 
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,

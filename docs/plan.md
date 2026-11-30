@@ -49,4 +49,10 @@ Full plan with rationale: https://claude.ai/artifact/Jxn9v2CEKzDZ8VLKwQJvif
    lines so Roundcube's filters keep working; ISPConfig's own scripts are untouched (PR #17). Find (16.1): mailbox with KQL FreeText
    (`from:`, `to:`, `subject:`, `body:`, words, phrases) in a folder or all of them, and the
    address list as in Search, with Range, Total and the Find properties (PR #18).
-7. **Deployment**: ISPConfig vhost snippet, systemd unit, fail2ban filter, install guide.
+7. **Deployment** *(in progress)*: ISPConfig vhost snippet, systemd unit, fail2ban filter, install guide.
+   Done: [install.md](install.md) and `deploy/`: Apache and nginx directives for the ISPConfig
+   site (proxy timeout above the longest heartbeat), a hardened systemd unit, a fail2ban
+   filter that bans only the address the proxy saw (checked in CI), the inotify sysctl,
+   Radicale 3.9 with Dovecot IMAP login, login cache and per-domain shared address lists,
+   RCMCardDAV and Kolab calendar settings for Roundcube; `--check-config`; plain log
+   lines under systemd.

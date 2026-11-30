@@ -1,0 +1,41 @@
+# Radicale rights for rustsync. Install to /etc/radicale/rights.
+#
+# Users have their own principal collection and everything under it, as
+# with Radicale's owner_only. The last rule shares an address book at
+# /directory/<domain>/ read-only with every user of that domain; list them in
+# rustsync's [dav] gal (for example gal = ["/directory/example.org/"]) so
+# that devices find colleagues in the address list. Leave it out if you do
+# not share address books.
+#
+# Upper-case R/W apply to principal and parent collections, lower-case r/w
+# to the address books and calendars themselves.
+
+# Everybody may read the root collection (needed for discovery).
+[root]
+user: .+
+collection:
+permissions: R
+
+# A user may read and write their own principal collection.
+[principal]
+user: .+
+collection: {user}
+permissions: RW
+
+# ... and the address books and calendars in it.
+[collections]
+user: .+
+collection: {user}/[^/]+
+permissions: rw
+
+# Shared address books, one per domain at /directory/<domain>/, read-only
+# for every user of that domain. Someone has to fill them: give one account
+# write access with a rule like this one, placed above the [directory] rule:
+#   [directory-admin]
+#   user: admin@example\.org
+#   collection: directory(/example\.org)?
+#   permissions: RWrw
+[directory]
+user: .+@(.+)
+collection: directory/{0}
+permissions: r

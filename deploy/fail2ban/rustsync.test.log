@@ -1,0 +1,6 @@
+ WARN rustsync::auth: authentication failed for user="bob@example.org" peer=127.0.0.1:60182 forwarded_for=203.0.113.5
+ WARN rustsync::auth: authentication failed for user="bob@example.org" peer=127.0.0.1:60183 forwarded_for=6.6.6.6, 203.0.113.6
+ WARN rustsync::auth: authentication failed for user="a\" peer=x forwarded_for=9.9.9.9" peer=127.0.0.1:60196 forwarded_for=203.0.113.7
+ WARN rustsync::auth: authentication failed for user="carol" peer=198.51.100.8:4431 forwarded_for=-
+ WARN rustsync::auth: authentication failed for user="dave" peer=[2001:db8::9]:4431 forwarded_for=-
+ INFO rustsync: rustsync 0.1.0 listening on 127.0.0.1:8080
